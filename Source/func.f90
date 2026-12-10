@@ -2872,6 +2872,7 @@ ELSE
    IF (ABS(SUM_GAS-1._EB) < TWENTY_EPSILON_EB) THEN
       ZZ_FILM = 0._EB
       DO I=1,N_VAP
+         IF (ZZ_INDEX(I)==0) CYCLE
          ZZ_FILM(ZZ_INDEX(I)) = Y_FILM(I)
       ENDDO
       ZZ_FILM(1) = 1._EB - SUM_FILM
