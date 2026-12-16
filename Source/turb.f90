@@ -13,7 +13,7 @@ PRIVATE
 
 PUBLIC :: INIT_TURB_ARRAYS, VARDEN_DYNSMAG, &
           WALL_MODEL, COMPRESSION_WAVE, TENSOR_DIFFUSIVITY_MODEL, &
-          SYNTHETIC_TURBULENCE, SYNTHETIC_EDDY_SETUP, TEST_FILTER, &
+          SYNTHETIC_TURBULENCE, SYNTHETIC_EDDY_SETUP, DFSEM_SET_PRINCIPAL_FRAME, TEST_FILTER, &
           TWOD_VORTEX_CERFACS, TWOD_VORTEX_UMD, TWOD_SOBOROT_UMD, &
           NS_ANALYTICAL_SOLUTION, NS_U_EXACT, NS_V_EXACT, NS_H_EXACT, SANDIA_DAT, SPECTRAL_OUTPUT, SANDIA_OUT, &
           FILL_EDGES, WALE_VISCOSITY, TAU_WALL_IJ, TEST_FILTER_LOCAL, K_SGS_POPE
@@ -98,7 +98,7 @@ SUBROUTINE NS_ANALYTICAL_SOLUTION(NM,T,RK_STAGE)
 INTEGER, INTENT(IN) :: NM,RK_STAGE
 REAL(EB), INTENT(IN) :: T
 INTEGER :: I,J,K
-REAL(EB) :: UP,WP
+REAL(EB) :: U2,W2
 REAL(EB), POINTER, DIMENSION(:,:,:) :: UU,WW,RHOP
 REAL(EB), PARAMETER :: AA=2._EB
 
@@ -138,14 +138,14 @@ DO K=0,KBP1
    ENDDO
 ENDDO
 
-! KRES loop
+! Use the same face-based kinetic energy as the momentum equation.
 
 DO K=1,KBAR
    DO J=1,JBAR
       DO I=1,IBAR
-         UP = 0.5_EB*(UU(I,J,K) + UU(I-1,J,K))
-         WP = 0.5_EB*(WW(I,J,K) + WW(I,J,K-1))
-         KRES(I,J,K) = 0.5_EB*(UP**2 + WP**2)
+         U2 = 0.5_EB*(UU(I,J,K)**2+UU(I-1,J,K)**2)
+         W2 = 0.5_EB*(WW(I,J,K)**2+WW(I,J,K-1)**2)
+         KRES(I,J,K) = 0.5_EB*(U2+W2)
       ENDDO
    ENDDO
 ENDDO
@@ -1113,46 +1113,34 @@ SUBROUTINE WALE_VISCOSITY(NU_T,G_IJ,DELTA)
 
 REAL(EB), INTENT(OUT) :: NU_T
 REAL(EB), INTENT(IN) :: G_IJ(3,3),DELTA
-REAL(EB) :: S_IJ(3,3),O_IJ(3,3),S2,O2,IV_SO,SD2,DENOM
-INTEGER :: I,J,K,L
+REAL(EB) :: S_IJ(3,3),G2_IJ(3,3),SD_IJ(3,3),S2,SD2,TRACE_G2,DENOM
+INTEGER :: I,J,K
 
-! compute strain and rotation tensors
+! Compute strain and the square of the velocity gradient tensor.
 
+G2_IJ = 0._EB
 DO J=1,3
    DO I=1,3
       S_IJ(I,J) = 0.5_EB * ( G_IJ(I,J) + G_IJ(J,I) )
-      O_IJ(I,J) = 0.5_EB * ( G_IJ(I,J) - G_IJ(J,I) )
-   ENDDO
-ENDDO
-
-! contraction of strain and rotation tensors
-
-S2 = 0._EB
-O2 = 0._EB
-DO J=1,3
-   DO I=1,3
-      S2 = S2 + S_IJ(I,J)*S_IJ(I,J)
-      O2 = O2 + O_IJ(I,J)*O_IJ(I,J)
-   ENDDO
-ENDDO
-
-! fourth order contraction
-
-IV_SO = 0._EB
-DO L=1,3
-   DO K=1,3
-      DO J=1,3
-         DO I=1,3
-            IV_SO = IV_SO + S_IJ(I,K)*S_IJ(K,J)*O_IJ(J,L)*O_IJ(L,I)
-         ENDDO
+      DO K=1,3
+         G2_IJ(I,J) = G2_IJ(I,J) + G_IJ(I,K)*G_IJ(K,J)
       ENDDO
    ENDDO
 ENDDO
 
-! using Caley-Hamilton theorem
+! The traceless symmetric square retains dilatation terms for nonzero velocity divergence.
 
-SD2 = ONSI*(S2*S2 + O2*O2) + TWTH*S2*O2 + 2._EB*IV_SO
-IF (SD2 < 0.0) SD2 = 0._EB
+TRACE_G2 = ONTH*(G2_IJ(1,1)+G2_IJ(2,2)+G2_IJ(3,3))
+S2 = 0._EB
+SD2 = 0._EB
+DO J=1,3
+   DO I=1,3
+      SD_IJ(I,J) = 0.5_EB*(G2_IJ(I,J)+G2_IJ(J,I))
+      IF (I==J) SD_IJ(I,J) = SD_IJ(I,J) - TRACE_G2
+      S2 = S2 + S_IJ(I,J)*S_IJ(I,J)
+      SD2 = SD2 + SD_IJ(I,J)*SD_IJ(I,J)
+   ENDDO
+ENDDO
 
 DENOM = S2**2.5_EB + SD2**1.25_EB
 IF (DENOM>TWENTY_EPSILON_EB) THEN
@@ -1624,28 +1612,12 @@ SUBROUTINE SYNTHETIC_EDDY_SETUP(NM)
 
 INTEGER, INTENT(IN) :: NM
 TYPE(VENTS_TYPE), POINTER :: VT
-INTEGER :: NE,NV,J
-REAL(EB) :: SIGMA_MAX,LAMBDA(3),SIGMA2(3),SLOS2
+INTEGER :: NE,NV
+REAL(EB) :: SIGMA_MAX
 
 VENT_LOOP: DO NV=1,MESHES(NM)%N_VENT
    VT => MESHES(NM)%VENTS(NV)
    IF (VT%N_EDDY==0) CYCLE VENT_LOOP
-   CALL DFSEM_SET_PRINCIPAL_FRAME(VT)
-   ! Poletto realizability: X_VAL_j = sum_k λ_k/σ_k^2 - 2 λ_j/σ_j^2 must be > 0
-   IF (ALL(VT%L_EDDY>TWO_EPSILON_EB)) THEN
-      LAMBDA(1) = VT%R_IJ(1,1); LAMBDA(2) = VT%R_IJ(2,2); LAMBDA(3) = VT%R_IJ(3,3)
-      SIGMA2 = VT%L_EDDY**2
-      SLOS2 = SUM(LAMBDA/SIGMA2)
-      DO J=1,3
-         IF (SLOS2 - 2._EB*LAMBDA(J)/SIGMA2(J) <= TWO_EPSILON_EB) THEN
-            WRITE(LU_ERR,'(A,A,A,I0,A)') &
-               'WARNING: VENT ',TRIM(VT%ID), &
-               ' DFSEM cannot realize principal stress component ',J, &
-               '; component amplitude set to 0. Increase EDDY_GAMMA2 or reduce stress anisotropy.'
-            EXIT
-         ENDIF
-      ENDDO
-   ENDIF
    SIGMA_MAX = MAXVAL(VT%L_EDDY)
    SELECT CASE(ABS(VT%IOR))
       CASE(1)
@@ -1982,6 +1954,7 @@ DO J=1,3
    IF (X_VAL > 0._EB) THEN
       ALPHA_MAG = SQRT(X_VAL/(2._EB*VT%EDDY_C2))
    ELSE
+      ! Realizability is checked when reading the VENT; allow roundoff at zero amplitude.
       ALPHA_MAG = 0._EB
    ENDIF
    SELECT CASE(J)
@@ -2073,15 +2046,38 @@ END SUBROUTINE EDDY_VELOCITY_CONTRIB
 
 SUBROUTINE DFSEM_SET_PRINCIPAL_FRAME(VT)
 
-! Set the eddy tensor R_IJ to the principal-stress coordinates
+! Validate the stress tensor and eddy lengths, then store the principal-stress coordinates.
 
 TYPE(VENTS_TYPE), INTENT(INOUT) :: VT
 
-REAL(EB) :: R_LOC(3,3),Q_LOC(3,3),LAMBDA(3)
+REAL(EB) :: R_LOC(3,3),Q_LOC(3,3),LAMBDA(3),STRESS_SCALE,SCALED_STRESS(3),SLOS2
+REAL(EB), PARAMETER :: STRESS_TOL=100._EB*EPSILON(1._EB)
+CHARACTER(MESSAGE_LENGTH) :: MESSAGE
+INTEGER :: J
 
+! Normalize to make the eigenvalue and realizability tolerances relative to the input stresses.
+STRESS_SCALE = MAXVAL(ABS(VT%R_IJ))
 R_LOC = VT%R_IJ
+IF (STRESS_SCALE>0._EB) R_LOC = R_LOC/STRESS_SCALE
 CALL EIGEN_SYMMETRIC_3X3_DESC(R_LOC,LAMBDA,Q_LOC)
-LAMBDA = MAX(LAMBDA,1.E-10_EB)
+IF (MINVAL(LAMBDA)<-STRESS_TOL*MAXVAL(ABS(LAMBDA))) THEN
+   WRITE(MESSAGE,'(3A)') 'ERROR: VENT ',TRIM(VT%ID),' REYNOLDS_STRESS must be positive semidefinite.'
+   CALL SHUTDOWN(MESSAGE,PROCESS_0_ONLY=.FALSE.) ; RETURN
+ENDIF
+LAMBDA = MAX(LAMBDA,0._EB)
+
+! Poletto realizability requires nonnegative eddy-intensity variances in all principal directions.
+SCALED_STRESS = LAMBDA*(VT%L_EDDY(1)/VT%L_EDDY)**2
+SLOS2 = SUM(SCALED_STRESS)
+DO J=1,3
+   IF (SLOS2-2._EB*SCALED_STRESS(J)<-STRESS_TOL*SLOS2) THEN
+      WRITE(MESSAGE,'(3A,I0,A)') 'ERROR: VENT ',TRIM(VT%ID), &
+         ' DFSEM eddy-intensity variance is negative in principal direction ',J, &
+         '. Choose a compatible EDDY_GAMMA2 or revise REYNOLDS_STRESS.'
+      CALL SHUTDOWN(MESSAGE,PROCESS_0_ONLY=.FALSE.) ; RETURN
+   ENDIF
+ENDDO
+LAMBDA = LAMBDA*STRESS_SCALE
 
 VT%R_IJ = 0._EB
 VT%R_IJ(1,1) = LAMBDA(1)
@@ -2120,7 +2116,7 @@ DO ITER=1,40
    IF (ABS(D(2,3))>MAX_OFF) THEN
       MAX_OFF = ABS(D(2,3)); P = 2; QI = 3
    ENDIF
-   IF (MAX_OFF<1.E-12_EB) EXIT
+   IF (MAX_OFF<TWO_EPSILON_EB) EXIT
 
    APP = D(P,P)
    AQQ = D(QI,QI)

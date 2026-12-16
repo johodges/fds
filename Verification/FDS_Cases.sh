@@ -89,6 +89,10 @@ $QFDS -d Complex_Geometry geom_bad_inverted_normals.fds
 $QFDS -p 4 -d Complex_Geometry geom_particle_cascade_2.fds
 $QFDS -d Complex_Geometry geom_simple.fds
 $QFDS -d Complex_Geometry geom_obst.fds
+$QFDS -p 8 -d Complex_Geometry geom_obst_compartments.fds
+$QFDS -p 16 -d Complex_Geometry geom_obst_compartments_split.fds
+$QFDS -p 3 -d Complex_Geometry geom_obst_pocket.fds
+$QFDS -d Complex_Geometry geom_mult.fds
 $QFDS -d Complex_Geometry geom_part_init.fds
 $QFDS -d Complex_Geometry geom_sphere1a.fds
 $QFDS -d Complex_Geometry geom_sphere1c.fds
@@ -110,6 +114,8 @@ $QFDS -d Complex_Geometry geom_texture3a.fds
 $QFDS -d Complex_Geometry geom_texture3b.fds
 $QFDS -d Complex_Geometry geom_texture4a.fds
 $QFDS -d Complex_Geometry geom_texture4b.fds
+$QFDS -p 8 -d Complex_Geometry geom_thin_obst_compartments.fds
+$QFDS -p 16 -d Complex_Geometry geom_thin_obst_compartments_split.fds
 $QFDS -d Complex_Geometry sphere_helium_1mesh.fds
 $QFDS -p 3 -d Complex_Geometry sphere_helium_3meshes.fds
 $QFDS -p 3 -d Complex_Geometry sphere_helium_conserve_3meshes.fds
@@ -181,6 +187,7 @@ $QFDS -p 3 -d Complex_Geometry thin_object_mass.fds
 $QFDS -p 2 -d Complex_Geometry geom_frozen_gas_unfreeze.fds
 $QFDS -d Complex_Geometry geom_helium_air_isothermal_1mesh.fds
 $QFDS -p 4 -d Complex_Geometry geom_helium_air_isothermal_4mesh.fds
+$QFDS -p 16 -d Complex_Geometry geom_tilted_cavity_conduction.fds
 $QFDS -d Complex_Geometry geom_burner_blocked_edges_N16_1mesh.fds
 $QFDS -p 4 -d Complex_Geometry geom_burner_blocked_edges_N16_4mesh.fds
 $QFDS -d Complex_Geometry geom_bar_blowing_suction_shift_0p002_N20.fds
@@ -481,6 +488,7 @@ $QFDS -p 8 -d Pressure_Solver duct_flow_uglmat_refine.fds
 $QFDS -p 5 -d Pressure_Solver hallways.fds
 $QFDS -p 8 -d Pressure_Solver tunnel_demo.fds
 $QFDS -p 8 -d Pressure_Solver tunnel_demo_glmat.fds
+$QFDS -d Pressure_Solver kinetic_energy.fds
 $QFDS -p 8 -d Pressure_Solver pressure_iteration2d_default.fds
 $QFDS -p 8 -d Pressure_Solver pressure_iteration2d_uglmat.fds
 $QFDS -p 8 -d Pressure_Solver pressure_iteration3d_default.fds
@@ -889,6 +897,7 @@ $QFDS -d Turbulence vreman_32.fds
 $QFDS -d Turbulence vreman_64.fds
 $QFDS -d Turbulence wale_32.fds
 $QFDS -d Turbulence wale_64.fds
+$QFDS -d Turbulence wale_dilatation.fds
 $QFDS -d Turbulence yplus_8.fds
 $QFDS -d Turbulence yplus_16.fds
 $QFDS -d Turbulence yplus_32.fds
@@ -897,6 +906,7 @@ $QFDS -d Turbulence sem_par_leddy_p2.fds
 $QFDS -d Turbulence sem_atm_leddy_p2.fds
 $QFDS -d Turbulence sem_ramp_leddy_p2.fds
 $QFDS -d Turbulence sem_open_wind.fds
+$QFDS -d Turbulence sem_reynolds_stress.fds
 $QFDS -d Turbulence ramp_prof_u_z.fds
 
 $QFDS -d WUI Bova_1a.fds
