@@ -65,6 +65,10 @@ INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_G5,HDF_SLCF_G6,HDF_SLCF_G7
 INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_COUNTER
 ! Per-mesh point and cell counts for each unique slice plane
 INTEGER(IB32), ALLOCATABLE, DIMENSION(:,:) :: HDF_SLCF_G1_NCELLS, HDF_SLCF_G1_NPOINTS
+! Each unique slice plane's file is opened only by the processes with points on the plane.  The
+! file's communicator holds them, and its first process leads, writing the values they share.
+TYPE(MPI_COMM), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_COMM
+LOGICAL, ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_IN, HDF_SLCF_LEAD
 ! Unique slice plane of each requested slice, and the slice's index on each mesh of this process
 INTEGER, ALLOCATABLE, DIMENSION(:) :: VTK_SLICE_PLANE
 INTEGER, ALLOCATABLE, DIMENSION(:,:) :: VTK_SLICE_INDEX
@@ -616,6 +620,9 @@ ENDSUBROUTINE DEALLOCATE_VTK_GAS_PHASE_GEOMETRY
 
 !> \brief Build the file-access property list used for every VTKHDF file
 !>
+!> \param PLIST_ID File access property list (out)
+!> \param COMM Processes that open the file, all of them if absent
+!>
 !> Collective metadata I/O is the important part.  By default every rank independently
 !> reads the same superblock, group and object-header blocks when a file or dataset is
 !> opened, and independently writes the same metadata when one is created, which turns
@@ -623,9 +630,10 @@ ENDSUBROUTINE DEALLOCATE_VTK_GAS_PHASE_GEOMETRY
 !> collective metadata operations rank 0 does the I/O and broadcasts.  The larger metadata
 !> block size trades a little file space for far fewer, larger metadata transfers.
 
-SUBROUTINE GET_VTK_FAPL(PLIST_ID)
+SUBROUTINE GET_VTK_FAPL(PLIST_ID,COMM)
 
 INTEGER(HID_T), INTENT(OUT) :: PLIST_ID
+TYPE(MPI_COMM), INTENT(IN), OPTIONAL :: COMM
 INTEGER :: ERROR
 
 CALL H5PCREATE_F(H5P_FILE_ACCESS_F, PLIST_ID, ERROR)
@@ -635,7 +643,11 @@ CALL H5PCREATE_F(H5P_FILE_ACCESS_F, PLIST_ID, ERROR)
 ! machinery.  HDF5's default driver does the same work without any of that.
 
 IF (N_MPI_PROCESSES>1) THEN
-   CALL H5PSET_FAPL_MPIO_F(PLIST_ID, MPI_COMM_WORLD, MPI_INFO_NULL, ERROR)
+   IF (PRESENT(COMM)) THEN
+      CALL H5PSET_FAPL_MPIO_F(PLIST_ID, COMM, MPI_INFO_NULL, ERROR)
+   ELSE
+      CALL H5PSET_FAPL_MPIO_F(PLIST_ID, MPI_COMM_WORLD, MPI_INFO_NULL, ERROR)
+   ENDIF
    CALL H5PSET_ALL_COLL_METADATA_OPS_F(PLIST_ID, .TRUE., ERROR)
    CALL H5PSET_COLL_METADATA_WRITE_F(PLIST_ID, .TRUE., ERROR)
 ENDIF
@@ -703,12 +715,14 @@ END SUBROUTINE CREATE_OPEN_VTKHDF
 !> \param G5 VTKHDF/Steps group (out)
 !> \param G6 VTKHDF/Steps/CellDataOffsets group (out)
 !> \param G7 VTKHDF/Steps/PointDataOffsets group (out)
+!> \param COMM Processes that open the file, all of them if absent
 !>
 !> The Steps groups are what make the file temporal: each output time appends one
 !> entry to the arrays under them saying where that step's data begins.
 
-SUBROUTINE CREATE_OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7)
+SUBROUTINE CREATE_OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7,COMM)
    CHARACTER(*), INTENT(IN) :: FILENAME
+   TYPE(MPI_COMM), INTENT(IN), OPTIONAL :: COMM
    INTEGER(HID_T), INTENT(OUT) :: FILE_ID        ! Identifiers
    INTEGER(HID_T), INTENT(INOUT) :: PLIST_ID       ! Identifiers
    INTEGER(HID_T), INTENT(OUT) :: G1,G2,G3,G4,G5,G6,G7 ! Group identifier
@@ -721,7 +735,7 @@ SUBROUTINE CREATE_OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6
    CALL MPI_COMM_RANK(MPI_COMM_WORLD, MPI_RANK, MPIERROR)
 
    ! Setup file access property list with parallel I/O access.
-   CALL GET_VTK_FAPL(PLIST_ID)
+   CALL GET_VTK_FAPL(PLIST_ID,COMM)
 
    ! Create the file collectively.
    CALL H5FCREATE_F(FILENAME, H5F_ACC_TRUNC_F, FILE_ID, ERROR, ACCESS_PRP = PLIST_ID)
@@ -761,10 +775,13 @@ END SUBROUTINE CREATE_OPEN_VTKHDF_SERIES
 !> \param G6 VTKHDF/Steps/CellDataOffsets group (out)
 !> \param G7 VTKHDF/Steps/PointDataOffsets group (out)
 !>
+!> \param COMM Processes that open the file, all of them if absent
+!>
 !> FLUSH_VTKHDF reopens each file this way after closing it to write it out.
 
-SUBROUTINE OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7)
+SUBROUTINE OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7,COMM)
    CHARACTER(*), INTENT(IN) :: FILENAME
+   TYPE(MPI_COMM), INTENT(IN), OPTIONAL :: COMM
    INTEGER(HID_T), INTENT(OUT) :: FILE_ID       ! Identifiers
    INTEGER(HID_T), INTENT(INOUT) :: PLIST_ID       ! Identifiers
    INTEGER(HID_T), INTENT(OUT) :: G1,G2,G3,G4,G5,G6,G7 ! Group identifier
@@ -775,7 +792,7 @@ SUBROUTINE OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7)
    CALL MPI_COMM_RANK(MPI_COMM_WORLD, MPI_RANK, MPIERROR)
 
    ! Setup file access property list with parallel I/O access.
-   CALL GET_VTK_FAPL(PLIST_ID)
+   CALL GET_VTK_FAPL(PLIST_ID,COMM)
 
    ! Create the file collectively.
    CALL H5FOPEN_F(FILENAME, H5F_ACC_RDWR_F, FILE_ID, ERROR, ACCESS_PRP = PLIST_ID)
@@ -841,31 +858,58 @@ SUBROUTINE CLOSE_VTKHDF_SERIES(FILE_ID,G1,G2,G3,G4,G5,G6,G7)
 END SUBROUTINE CLOSE_VTKHDF_SERIES
 
 
+!> \brief Give every process the sizes of every part of a VTKHDF UnstructuredGrid file
+!>
+!> \param PARTS Grids of this process's parts, in order
+!> \param COUNTS Number of points, cells and connectivity ids of every part of every process (out)
+!>
+!> The parts of the file are numbered mesh by mesh, with the same number of parts for every
+!> mesh, so the parts of this process follow on from those of the meshes below
+!> LOWER_MESH_INDEX.  One sum over every process gives the sizes of every part, so every
+!> process calls this, including those that do not open the file.
+
+SUBROUTINE COUNT_MESH_PARTS(PARTS,COUNTS)
+
+TYPE(VTK_PART_TYPE), DIMENSION(:), INTENT(IN) :: PARTS
+INTEGER, DIMENSION(:,:), INTENT(OUT) :: COUNTS
+INTEGER :: N_PARTS,FIRST,I,IERR
+
+N_PARTS = SIZE(COUNTS,2)
+FIRST   = (LOWER_MESH_INDEX-1)*(N_PARTS/NMESHES)
+
+COUNTS = 0
+DO I=1,SIZE(PARTS)
+   COUNTS(:,FIRST+I) = (/PARTS(I)%NP,PARTS(I)%NC,PARTS(I)%NK/)
+ENDDO
+IF (N_MPI_PROCESSES>1) CALL MPI_ALLREDUCE(MPI_IN_PLACE,COUNTS,3*N_PARTS,MPI_INTEGER,MPI_SUM,MPI_COMM_WORLD,IERR)
+
+END SUBROUTINE COUNT_MESH_PARTS
+
+
 !> \brief Write the grid of a VTKHDF UnstructuredGrid file, one part per mesh or several
 !>
 !> \param G1 VTKHDF group of the file
 !> \param CRP_LIST Dataset creation property list
 !> \param PLIST_ID Data transfer property list
 !> \param PARTS Grids of this process's parts, in order.  Their arrays are released here.
-!> \param COUNTS Number of points, cells and connectivity ids of every part of every process (out)
+!> \param COUNTS Number of points, cells and connectivity ids of every part, from COUNT_MESH_PARTS
 !> \param G_CELL Group for the cell colours, when the parts have them
+!> \param LEAD This process writes the sizes of the parts.  Process 0 does if absent.
 !>
-!> The parts of the file are numbered mesh by mesh, with the same number of parts for every
-!> mesh, so the parts of this process follow on from those of the meshes below
-!> LOWER_MESH_INDEX.  One sum gives every process the sizes of every part, and every
-!> dataset then takes a single collective write, whatever the number of meshes.
+!> Every dataset takes a single collective write, whatever the number of meshes.
 
-SUBROUTINE WRITE_MESH_PARTS(G1,CRP_LIST,PLIST_ID,PARTS,COUNTS,G_CELL)
+SUBROUTINE WRITE_MESH_PARTS(G1,CRP_LIST,PLIST_ID,PARTS,COUNTS,G_CELL,LEAD)
 
 INTEGER(HID_T), INTENT(IN) :: G1
 INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST,PLIST_ID
 TYPE(VTK_PART_TYPE), DIMENSION(:), INTENT(INOUT) :: PARTS
-INTEGER, DIMENSION(:,:), INTENT(OUT) :: COUNTS
+INTEGER, DIMENSION(:,:), INTENT(IN) :: COUNTS
 INTEGER(HID_T), INTENT(IN), OPTIONAL :: G_CELL
+LOGICAL, INTENT(IN), OPTIONAL :: LEAD
 INTEGER, DIMENSION(SIZE(PARTS)) :: P_START,P_COUNT,C_START,C_COUNT,K_START,K_COUNT,O_START,O_COUNT
 INTEGER, DIMENSION(SIZE(COUNTS,2)) :: N_POINTS,N_CELLS,N_CONN,N_OFFSETS
 INTEGER, DIMENSION(1) :: B_START,B_COUNT
-INTEGER :: N_PARTS,N_LOCAL,FIRST,I,N,NB,IP,IC,IK,IO,IERR
+INTEGER :: N_PARTS,N_LOCAL,FIRST,I,N,NB,IP,IC,IK,IO
 INTEGER(HSIZE_T) :: BASE
 TYPE(VTK_PART_TYPE) :: ALL
 
@@ -873,11 +917,6 @@ N_PARTS = SIZE(COUNTS,2)
 N_LOCAL = SIZE(PARTS)
 FIRST   = (LOWER_MESH_INDEX-1)*(N_PARTS/NMESHES)
 
-COUNTS = 0
-DO I=1,N_LOCAL
-   COUNTS(:,FIRST+I) = (/PARTS(I)%NP,PARTS(I)%NC,PARTS(I)%NK/)
-ENDDO
-IF (N_MPI_PROCESSES>1) CALL MPI_ALLREDUCE(MPI_IN_PLACE,COUNTS,3*N_PARTS,MPI_INTEGER,MPI_SUM,MPI_COMM_WORLD,IERR)
 N_POINTS  = COUNTS(1,:)
 N_CELLS   = COUNTS(2,:)
 N_CONN    = COUNTS(3,:)
@@ -918,7 +957,7 @@ DO I=1,N_LOCAL
 ENDDO
 
 NB = 0
-IF (MY_RANK==0) NB = 1
+IF (LEADS_FILE(LEAD)) NB = 1
 B_START = 0
 B_COUNT = N_PARTS
 CALL APPEND_BLOCKS(G1,'NumberOfPoints',N_PARTS,N_PARTS,NB,B_START,B_COUNT,CRP_LIST,PLIST_ID,BASE,IDATA=N_POINTS)
@@ -937,6 +976,21 @@ IF (PRESENT(G_CELL)) CALL APPEND_POINTS(G_CELL,'Color',VTK_STEP_CHUNK(N_CELLS),S
                                         CRP_LIST,PLIST_ID,ALL%COLORS)
 
 END SUBROUTINE WRITE_MESH_PARTS
+
+
+!> \brief Is this the process that writes the values every process of a file shares?
+!>
+!> \param LEAD Whether this process leads the file, for a file with a communicator of its own.
+!>        Process 0 leads the files every process opens.
+
+LOGICAL FUNCTION LEADS_FILE(LEAD)
+LOGICAL, INTENT(IN), OPTIONAL :: LEAD
+IF (PRESENT(LEAD)) THEN
+   LEADS_FILE = LEAD
+ELSE
+   LEADS_FILE = MY_RANK==0
+ENDIF
+END FUNCTION LEADS_FILE
 
 
 !> \brief Build the part of mesh NM made of obstruction faces
@@ -1080,6 +1134,7 @@ DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
    END ASSOCIATE
 ENDDO
 
+CALL COUNT_MESH_PARTS(PARTS,COUNTS)
 CALL WRITE_MESH_PARTS(HDF_SM3D_G1,HDF_SM3D_CRP_LIST,HDF_SM3D_PLIST_ID,PARTS,COUNTS)
 ALLOCATE(HDF_SM3D_NPOINTS(NMESHES))
 HDF_SM3D_NPOINTS = COUNTS(1,:)
@@ -1110,7 +1165,7 @@ TNOW = CURRENT_TIME()
 SINGLE_PROCESS_IF: IF (N_MPI_PROCESSES==1) THEN
    IF (SLCF_UNFLUSHED .AND. ALLOCATED(HDF_SLCF_FILE_ID)) THEN
       DO II=1,MESHES(1)%N_UNIQUE_SLCF
-         CALL H5FFLUSH_F(HDF_SLCF_FILE_ID(II),H5F_SCOPE_GLOBAL_F,ERROR)
+         IF (HDF_SLCF_IN(II)) CALL H5FFLUSH_F(HDF_SLCF_FILE_ID(II),H5F_SCOPE_GLOBAL_F,ERROR)
       ENDDO
    ENDIF
    IF (SM3D_UNFLUSHED .AND. N_SMOKE3D>0) CALL H5FFLUSH_F(HDF_SM3D_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
@@ -1165,11 +1220,12 @@ SUBROUTINE CLOSE_VTKHDF_SMOKE3D()
    ENDIF
 END SUBROUTINE CLOSE_VTKHDF_SMOKE3D
 
-!> \brief Close the slice VTKHDF files
+!> \brief Close the slice VTKHDF files this process has open
 
 SUBROUTINE CLOSE_VTKHDF_SLICE()
 INTEGER :: IQ
    DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
+      IF (.NOT.HDF_SLCF_IN(IQ)) CYCLE
       CALL CLOSE_VTKHDF_SERIES(HDF_SLCF_FILE_ID(IQ),&
          HDF_SLCF_G1(IQ),HDF_SLCF_G2(IQ),HDF_SLCF_G3(IQ),HDF_SLCF_G4(IQ),&
          HDF_SLCF_G5(IQ),HDF_SLCF_G6(IQ),HDF_SLCF_G7(IQ))
@@ -1205,7 +1261,7 @@ SUBROUTINE OPEN_VTKHDF_SMOKE3D()
       HDF_SM3D_G1,HDF_SM3D_G2,HDF_SM3D_G3,HDF_SM3D_G4,HDF_SM3D_G5,HDF_SM3D_G6,HDF_SM3D_G7)
 END SUBROUTINE OPEN_VTKHDF_SMOKE3D
 
-!> \brief Reopen the slice VTKHDF files
+!> \brief Reopen the slice VTKHDF files this process writes
 
 SUBROUTINE OPEN_VTKHDF_SLICE()
 CHARACTER(FN_LENGTH) :: FILENAME,SLCFNAME
@@ -1221,12 +1277,13 @@ ALLOCATE(HDF_SLCF_G5(MESHES(1)%N_UNIQUE_SLCF))
 ALLOCATE(HDF_SLCF_G6(MESHES(1)%N_UNIQUE_SLCF))
 ALLOCATE(HDF_SLCF_G7(MESHES(1)%N_UNIQUE_SLCF))
    UNIQUE_LOOPF: DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
+      IF (.NOT.HDF_SLCF_IN(IQ)) CYCLE UNIQUE_LOOPF
       SLCFNAME = MESHES(1)%UNIQUE_SLICE_NAMES(IQ)
       WRITE(FILENAME,'(A,A,A,A)') TRIM(VTK_DIR)//TRIM(CHID),'_',&
          TRIM(SLCFNAME),'.vtkhdf'
       CALL OPEN_VTKHDF_SERIES(FILENAME,HDF_SLCF_FILE_ID(IQ),HDF_SLCF_PLIST_ID(IQ),&
          HDF_SLCF_G1(IQ),HDF_SLCF_G2(IQ),HDF_SLCF_G3(IQ),HDF_SLCF_G4(IQ),&
-         HDF_SLCF_G5(IQ),HDF_SLCF_G6(IQ),HDF_SLCF_G7(IQ))
+         HDF_SLCF_G5(IQ),HDF_SLCF_G6(IQ),HDF_SLCF_G7(IQ),COMM=HDF_SLCF_COMM(IQ))
    ENDDO UNIQUE_LOOPF
 END SUBROUTINE OPEN_VTKHDF_SLICE
 
@@ -1258,6 +1315,11 @@ END FUNCTION FIRST_SLICE_ON_PLANE
 !>
 !> A mesh the plane misses has an empty part, so that every file has one part per mesh.
 !> Terrain slices are numbered in the order they appear in the mesh's slice list.
+!>
+!> Only the processes with points on the plane open the file, so that a plane crossing a few
+!> meshes costs the other processes nothing at each output time.  They are given a communicator
+!> of their own here.  A plane with no points at all is written by process 0, so that its file
+!> still exists.
 
 SUBROUTINE INITIALIZE_VTKHDF_SLICE(FILENAME,SLCFNAME,II)
 
@@ -1265,12 +1327,8 @@ CHARACTER(*), INTENT(IN) :: FILENAME,SLCFNAME
 INTEGER, INTENT(IN) :: II
 INTEGER, DIMENSION(3,NMESHES) :: COUNTS
 TYPE(VTK_PART_TYPE), DIMENSION(LOWER_MESH_INDEX:UPPER_MESH_INDEX) :: PARTS
-INTEGER :: NM,N,NN,NTSL
+INTEGER :: NM,N,NN,NTSL,COLOR,COMM_RANK,IERR
 TYPE(SLICE_TYPE), POINTER :: SLP
-
-CALL CREATE_OPEN_VTKHDF_SERIES(FILENAME,HDF_SLCF_FILE_ID(II),HDF_SLCF_PLIST_ID(II),&
-   HDF_SLCF_G1(II),HDF_SLCF_G2(II),HDF_SLCF_G3(II),HDF_SLCF_G4(II),&
-   HDF_SLCF_G5(II),HDF_SLCF_G6(II),HDF_SLCF_G7(II))
 
 MESH_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
    IF (MESHES(NM)%EMPTY_UNIQUE_SLICE(II)) CYCLE MESH_LOOP
@@ -1288,9 +1346,31 @@ MESH_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
    END ASSOCIATE
 ENDDO MESH_LOOP
 
-CALL WRITE_MESH_PARTS(HDF_SLCF_G1(II),HDF_SLCF_CRP_LIST(II),HDF_SLCF_PLIST_ID(II),PARTS,COUNTS)
+CALL COUNT_MESH_PARTS(PARTS,COUNTS)
 HDF_SLCF_G1_NPOINTS(II,:) = INT(COUNTS(1,:),IB32)
 HDF_SLCF_G1_NCELLS(II,:)  = INT(COUNTS(2,:),IB32)
+
+HDF_SLCF_IN(II) = ANY(COUNTS(1,LOWER_MESH_INDEX:UPPER_MESH_INDEX)>0)
+IF (ALL(COUNTS(1,:)==0)) HDF_SLCF_IN(II) = MY_RANK==0
+HDF_SLCF_LEAD(II) = HDF_SLCF_IN(II)
+IF (N_MPI_PROCESSES>1) THEN
+   COLOR = MPI_UNDEFINED
+   IF (HDF_SLCF_IN(II)) COLOR = 1
+   CALL MPI_COMM_SPLIT(MPI_COMM_WORLD,COLOR,MY_RANK,HDF_SLCF_COMM(II),IERR)
+   IF (HDF_SLCF_IN(II)) THEN
+      CALL MPI_COMM_RANK(HDF_SLCF_COMM(II),COMM_RANK,IERR)
+      HDF_SLCF_LEAD(II) = COMM_RANK==0
+   ENDIF
+ELSE
+   HDF_SLCF_COMM(II) = MPI_COMM_WORLD
+ENDIF
+IF (.NOT.HDF_SLCF_IN(II)) RETURN
+
+CALL CREATE_OPEN_VTKHDF_SERIES(FILENAME,HDF_SLCF_FILE_ID(II),HDF_SLCF_PLIST_ID(II),&
+   HDF_SLCF_G1(II),HDF_SLCF_G2(II),HDF_SLCF_G3(II),HDF_SLCF_G4(II),&
+   HDF_SLCF_G5(II),HDF_SLCF_G6(II),HDF_SLCF_G7(II),COMM=HDF_SLCF_COMM(II))
+CALL WRITE_MESH_PARTS(HDF_SLCF_G1(II),HDF_SLCF_CRP_LIST(II),HDF_SLCF_PLIST_ID(II),PARTS,COUNTS,&
+                      LEAD=HDF_SLCF_LEAD(II))
 
 END SUBROUTINE INITIALIZE_VTKHDF_SLICE
 
@@ -1321,6 +1401,7 @@ DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
    CALL BUILD_OBST_PART(NM,.TRUE.,PARTS(2*NM-1))
    CALL BUILD_CFACE_PART(NM,.TRUE.,PARTS(2*NM))
 ENDDO
+CALL COUNT_MESH_PARTS(PARTS,COUNTS)
 CALL WRITE_MESH_PARTS(G1,CRP_LIST,PLIST_ID,PARTS,COUNTS,G_CELL=G2)
 
 CALL CLOSE_VTKHDF(FILE_ID,G1,G2,G3,G4)
@@ -1355,6 +1436,7 @@ DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
    CALL BUILD_OBST_PART(NM,.FALSE.,PARTS(2*NM-1))
    CALL BUILD_CFACE_PART(NM,.FALSE.,PARTS(2*NM))
 ENDDO
+CALL COUNT_MESH_PARTS(PARTS,COUNTS)
 CALL WRITE_MESH_PARTS(HDF_BNDF_G1,HDF_BNDF_CRP_LIST,HDF_BNDF_PLIST_ID,PARTS,COUNTS)
 
 IF (.NOT.ALLOCATED(NCELLS_VTK)) ALLOCATE(NCELLS_VTK(2*NMESHES),NPOINTS_VTK(2*NMESHES),NCONNECTIONS_VTK(2*NMESHES))
@@ -2401,6 +2483,9 @@ ALLOCATE(HDF_SLCF_G5(MESHES(1)%N_UNIQUE_SLCF))
 ALLOCATE(HDF_SLCF_G6(MESHES(1)%N_UNIQUE_SLCF))
 ALLOCATE(HDF_SLCF_G7(MESHES(1)%N_UNIQUE_SLCF))
 ALLOCATE(HDF_SLCF_COUNTER(MESHES(1)%N_UNIQUE_SLCF))
+ALLOCATE(HDF_SLCF_COMM(MESHES(1)%N_UNIQUE_SLCF))
+ALLOCATE(HDF_SLCF_IN(MESHES(1)%N_UNIQUE_SLCF))
+ALLOCATE(HDF_SLCF_LEAD(MESHES(1)%N_UNIQUE_SLCF))
 ALLOCATE(HDF_SLCF_G1_NCELLS(MESHES(1)%N_UNIQUE_SLCF,NMESHES))
 ALLOCATE(HDF_SLCF_G1_NPOINTS(MESHES(1)%N_UNIQUE_SLCF,NMESHES))
 HDF_SLCF_G1_NCELLS = 0_IB32
@@ -2561,8 +2646,9 @@ END SUBROUTINE BUILD_VTK_SLICE_MAPS
 !> \param DO_SL3D Write the 3-D slices
 !> \param DO_SLCF Write the planar slices
 !>
-!> Each unique slice plane has a file of its own, holding every quantity requested on the plane.
-!> The quantities are evaluated with the routines DUMP_SLCF uses, so the two outputs agree.
+!> Each unique slice plane has a file of its own, holding every quantity requested on the plane,
+!> and written only by the processes with points on the plane.  The quantities are evaluated
+!> with the routines DUMP_SLCF uses, so the two outputs agree.
 
 SUBROUTINE DUMP_SLCF_VTK(T,DT,DO_SL3D,DO_SLCF)
 
@@ -2610,10 +2696,10 @@ ALLOCATE(LOCAL_DATA(1024))
 
 PLANE_LOOP: DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
 
-   IF (.NOT.DUE(IQ)) CYCLE PLANE_LOOP
+   IF (.NOT.DUE(IQ) .OR. .NOT.HDF_SLCF_IN(IQ)) CYCLE PLANE_LOOP
 
    CALL APPEND_STEP(HDF_SLCF_G5(IQ),HDF_SLCF_CRP_LIST(IQ),HDF_SLCF_PLIST_ID(IQ),HDF_SLCF_COUNTER(IQ),T,NMESHES,&
-                    0_HSIZE_T,0_HSIZE_T)
+                    0_HSIZE_T,0_HSIZE_T,LEAD=HDF_SLCF_LEAD(IQ))
 
    ! Where each mesh's block starts within one output time.  The meshes the plane misses have
    ! empty blocks.
@@ -2678,7 +2764,8 @@ PLANE_LOOP: DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
 
       CALL APPEND_BLOCKS(HDF_SLCF_G4(IQ),TRIM(QTY),VTK_STEP_CHUNK(HDF_SLCF_G1_NPOINTS(IQ,:)),N_TOTAL,N_LOCAL,&
                          BLK_START,BLK_COUNT,HDF_SLCF_CRP_LIST(IQ),HDF_SLCF_PLIST_ID(IQ),BASE,FDATA=LOCAL_DATA)
-      CALL APPEND_STEP_INDEX(HDF_SLCF_G7(IQ),TRIM(QTY),BASE,HDF_SLCF_CRP_LIST(IQ),HDF_SLCF_PLIST_ID(IQ))
+      CALL APPEND_STEP_INDEX(HDF_SLCF_G7(IQ),TRIM(QTY),BASE,HDF_SLCF_CRP_LIST(IQ),HDF_SLCF_PLIST_ID(IQ),&
+                             LEAD=HDF_SLCF_LEAD(IQ))
 
    ENDDO QUANTITY_LOOP
 
@@ -3116,17 +3203,19 @@ END SUBROUTINE EXCHANGE_NSLICE_INFO
 !> \param IVAL Value to append
 !> \param CRP_LIST Dataset creation property list, used if the dataset has to be created
 !> \param PLIST_ID Data transfer property list
+!> \param LEAD This process contributes the value.  Process 0 does if absent.
 !>
 !> The values are offsets into datasets that grow at every output time, so they are 64 bit
 !> integers: the data of a large case passes 2**31 values within a few dozen output times.
-!> Every process takes part in the collective write, but only process 0 contributes the value.
+!> Every process of the file takes part in the collective write, but only one contributes the value.
 
-SUBROUTINE APPEND_STEP_INDEX(GROUP_ID,SNAME,IVAL,CRP_LIST,PLIST_ID)
+SUBROUTINE APPEND_STEP_INDEX(GROUP_ID,SNAME,IVAL,CRP_LIST,PLIST_ID,LEAD)
 USE, INTRINSIC :: ISO_C_BINDING, ONLY: C_LOC
 INTEGER(HID_T), INTENT(IN) :: GROUP_ID
 INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST,PLIST_ID
 CHARACTER(*), INTENT(IN) :: SNAME
 INTEGER(HSIZE_T), INTENT(IN) :: IVAL
+LOGICAL, INTENT(IN), OPTIONAL :: LEAD
 INTEGER(HSIZE_T), DIMENSION(1), TARGET :: BUF
 INTEGER(HID_T) :: DSET_ID,MEMSPACE,DATASPACE
 INTEGER(HSIZE_T), DIMENSION(1) :: CHUNK,DIMS,MDIM,COUNT,NEW_DIMS
@@ -3142,7 +3231,7 @@ NEW_DIMS = DIMS + COUNT
 CALL H5DSET_EXTENT_F(DSET_ID,NEW_DIMS,ERROR)
 CALL H5DGET_SPACE_F(DSET_ID,DATASPACE,ERROR)
 CALL H5SCREATE_SIMPLE_F(1,COUNT,MEMSPACE,ERROR)
-IF (MY_RANK==0) THEN
+IF (LEADS_FILE(LEAD)) THEN
    CALL H5SSELECT_HYPERSLAB_F(DATASPACE,H5S_SELECT_SET_F,DIMS,COUNT,ERROR)
 ELSE
    CALL H5SSELECT_NONE_F(DATASPACE,ERROR)
@@ -3168,15 +3257,17 @@ END SUBROUTINE APPEND_STEP_INDEX
 !> \param PART_OFFSET Where the output time's parts begin
 !> \param POINT_OFFSET Where the output time's points begin.  Its cells and connectivity begin
 !>        at the same place, because the only output whose grid changes has one cell per point.
+!> \param LEAD This process writes the step's offsets.  Process 0 does if absent.
 !>
 !> Outputs whose grid is written once pass zero offsets, so every output time refers to it.
 
-SUBROUTINE APPEND_STEP(G5,CRP_LIST,PLIST_ID,NSTEPS,T,NPARTS,PART_OFFSET,POINT_OFFSET)
+SUBROUTINE APPEND_STEP(G5,CRP_LIST,PLIST_ID,NSTEPS,T,NPARTS,PART_OFFSET,POINT_OFFSET,LEAD)
 INTEGER(HID_T), INTENT(IN) :: G5
 INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST,PLIST_ID,NSTEPS
 REAL(EB), INTENT(IN) :: T
 INTEGER, INTENT(IN) :: NPARTS
 INTEGER(HSIZE_T), INTENT(IN) :: PART_OFFSET,POINT_OFFSET
+LOGICAL, INTENT(IN), OPTIONAL :: LEAD
 INTEGER(HID_T) :: DSET_ID
 INTEGER(HSIZE_T), DIMENSION(1) :: CHUNK,DIMS,MDIM
 REAL(FB), DIMENSION(1) :: VTK_T
@@ -3187,11 +3278,11 @@ VTK_T = REAL(T,FB)
 CALL PARALLEL_INIT(H5T_IEEE_F32LE,G5,'Values',CRP_LIST,1,CHUNK,DIMS,DSET_ID,PLIST_ID,MDIM)
 CALL APPEND_RANK1_DATASET_F32(DSET_ID,PLIST_ID,VTK_T,1)
 CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-CALL APPEND_STEP_INDEX(G5,'NumberOfParts',INT(NPARTS,HSIZE_T),CRP_LIST,PLIST_ID)
-CALL APPEND_STEP_INDEX(G5,'PartOffsets',PART_OFFSET,CRP_LIST,PLIST_ID)
-CALL APPEND_STEP_INDEX(G5,'PointOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID)
-CALL APPEND_STEP_INDEX(G5,'CellOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID)
-CALL APPEND_STEP_INDEX(G5,'ConnectivityIdOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID)
+CALL APPEND_STEP_INDEX(G5,'NumberOfParts',INT(NPARTS,HSIZE_T),CRP_LIST,PLIST_ID,LEAD)
+CALL APPEND_STEP_INDEX(G5,'PartOffsets',PART_OFFSET,CRP_LIST,PLIST_ID,LEAD)
+CALL APPEND_STEP_INDEX(G5,'PointOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID,LEAD)
+CALL APPEND_STEP_INDEX(G5,'CellOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID,LEAD)
+CALL APPEND_STEP_INDEX(G5,'ConnectivityIdOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID,LEAD)
 NSTEPS = NSTEPS + 1
 CHUNK = 1_HSIZE_T
 CALL ADD_ATTRIBUTE_INT(G5,CHUNK,'NSteps',NSTEPS)
