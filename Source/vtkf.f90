@@ -57,6 +57,8 @@ INTEGER(HID_T) :: HDF_SM3D_G1,HDF_SM3D_G2,HDF_SM3D_G3,HDF_SM3D_G4,HDF_SM3D_G5,HD
 INTEGER(HID_T) :: HDF_SM3D_COUNTER=0
 INTEGER, ALLOCATABLE, DIMENSION(:) :: HDF_SM3D_NPOINTS   ! Number of Smoke3D points of each mesh
 
+LOGICAL :: SLCF_UNFLUSHED=.FALSE.,SM3D_UNFLUSHED=.FALSE.,BNDF_UNFLUSHED=.FALSE.,PART_UNFLUSHED=.FALSE. ! Written since last flush
+
 INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_FILE_ID, HDF_SLCF_PLIST_ID, HDF_SLCF_CRP_LIST
 INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_G1,HDF_SLCF_G2,HDF_SLCF_G3,HDF_SLCF_G4
 INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_G5,HDF_SLCF_G6,HDF_SLCF_G7 ! Group identifier
@@ -120,7 +122,7 @@ PUBLIC WRITE_PARAVIEW_STATE_FILE,EXCHANGE_NSLICE_INFO
 #ifdef WITH_HDF5
 ! Everything the rest of FDS needs from the VTKHDF writers.  The HDF5 plumbing is private.
 
-PUBLIC WRITE_VTKHDF_GEOM_FILE,DUMP_VTK_MESH_OUTPUTS_SERIES,&
+PUBLIC WRITE_VTKHDF_GEOM_FILE,DUMP_VTK_MESH_OUTPUTS_SERIES,FLUSH_VTKHDF,&
        CLOSE_VTKHDF_BNDF,CLOSE_VTKHDF_SMOKE3D,CLOSE_VTKHDF_SLICE,CLOSE_VTKHDF_PART
 #endif
 
@@ -829,7 +831,6 @@ SUBROUTINE CLOSE_VTKHDF_SERIES(FILE_ID,G1,G2,G3,G4,G5,G6,G7)
    INTEGER(HID_T), INTENT(IN) :: FILE_ID, G1,G2,G3,G4,G5,G6,G7
    INTEGER  :: ERROR                    !< IO Error status.
    CALL VTK_DSET_CACHE_PURGE()
-   CALL H5FFLUSH_F(FILE_ID,H5F_SCOPE_LOCAL_F,ERROR)
    CALL H5GCLOSE_F(G7, ERROR)
    CALL H5GCLOSE_F(G6, ERROR)
    CALL H5GCLOSE_F(G5, ERROR)
@@ -1086,36 +1087,46 @@ HDF_SM3D_NPOINTS = COUNTS(1,:)
 
 END SUBROUTINE INITIALIZE_VTKHDF_SMOKE3D
 
-!> \brief Make the VTKHDF files written at this output time readable on disk
-!>
-!> \param WROTE_SLCF Slice files were written since the last flush
-!> \param WROTE_SM3D The Smoke3D file was written since the last flush
-!> \param WROTE_BNDF The boundary file was written since the last flush
-!> \param WROTE_PART Particle files were written since the last flush
+!> \brief Make the VTKHDF files written since the last flush readable on disk
 !>
 !> With MPI-IO, HDF5 defers the superblock, group and object-header writes, so a run that
 !> is killed without closing its files leaves them with no readable header.  Flushing pushes
-!> the metadata out so that the files on disk stay loadable while the run continues.  Each
-!> output has its own clock, so only the files written at this time step are flushed: a
-!> flush of an unchanged file still costs a metadata cache walk and an MPI_File_sync.
+!> the metadata out so that the files on disk stay loadable while the run continues.
+!>
+!> Every flush ends in an MPI_File_sync, which on many file systems costs far more than the
+!> output itself, so the files follow the DT_FLUSH clock of the other output files rather
+!> than being flushed at every output time, and a file not written since its last flush is
+!> skipped.  Files that are closed after each output time are complete on disk already.
+!> Every process calls this at the same time steps, because a flush is collective.
 
-SUBROUTINE FLUSH_VTKHDF(WROTE_SLCF,WROTE_SM3D,WROTE_BNDF,WROTE_PART)
+SUBROUTINE FLUSH_VTKHDF
 
-LOGICAL, INTENT(IN) :: WROTE_SLCF,WROTE_SM3D,WROTE_BNDF,WROTE_PART
+USE COMP_FUNCTIONS, ONLY : CURRENT_TIME
 INTEGER :: II,N,ERROR
+REAL(EB) :: TNOW
 
-IF (WROTE_SLCF .AND. ALLOCATED(HDF_SLCF_FILE_ID)) THEN
+IF (.NOT.VTK_KEEPOPEN) RETURN
+TNOW = CURRENT_TIME()
+
+IF (SLCF_UNFLUSHED .AND. ALLOCATED(HDF_SLCF_FILE_ID)) THEN
    DO II=1,MESHES(1)%N_UNIQUE_SLCF
       CALL H5FFLUSH_F(HDF_SLCF_FILE_ID(II),H5F_SCOPE_GLOBAL_F,ERROR)
    ENDDO
 ENDIF
-IF (WROTE_SM3D .AND. N_SMOKE3D>0) CALL H5FFLUSH_F(HDF_SM3D_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
-IF (WROTE_BNDF) CALL H5FFLUSH_F(HDF_BNDF_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
-IF (WROTE_PART .AND. ALLOCATED(HDF_PART_FILE_ID)) THEN
+IF (SM3D_UNFLUSHED .AND. N_SMOKE3D>0) CALL H5FFLUSH_F(HDF_SM3D_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
+IF (BNDF_UNFLUSHED) CALL H5FFLUSH_F(HDF_BNDF_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
+IF (PART_UNFLUSHED .AND. ALLOCATED(HDF_PART_FILE_ID)) THEN
    DO N=1,N_LAGRANGIAN_CLASSES
       CALL H5FFLUSH_F(HDF_PART_FILE_ID(N),H5F_SCOPE_GLOBAL_F,ERROR)
    ENDDO
 ENDIF
+
+SLCF_UNFLUSHED = .FALSE.
+SM3D_UNFLUSHED = .FALSE.
+BNDF_UNFLUSHED = .FALSE.
+PART_UNFLUSHED = .FALSE.
+
+T_USED(7) = T_USED(7) + CURRENT_TIME() - TNOW
 
 END SUBROUTINE FLUSH_VTKHDF
 
@@ -2283,14 +2294,12 @@ IF (DO_PART) THEN
    IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_PART()
 ENDIF
 
-! Make what has been written readable on disk.  Without this a run that is killed leaves
-! files that HDF5 cannot open at all, because with MPI-IO the superblock and the group and
-! object headers are not written until the file is closed.  Only the files written by this
-! call are flushed.
+! Note the files written, for FLUSH_VTKHDF to make readable on disk at the next flush time
 
-IF (VTK_KEEPOPEN .AND. FLUSH_FILE_BUFFERS) THEN
-   CALL FLUSH_VTKHDF(INITIAL_DUMP.OR.DO_SL3D.OR.DO_SLCF,INITIAL_DUMP.OR.DO_SM3D,INITIAL_DUMP.OR.DO_BNDF,INITIAL_DUMP.OR.DO_PART)
-ENDIF
+SLCF_UNFLUSHED = SLCF_UNFLUSHED .OR. INITIAL_DUMP .OR. DO_SL3D .OR. DO_SLCF
+SM3D_UNFLUSHED = SM3D_UNFLUSHED .OR. INITIAL_DUMP .OR. DO_SM3D
+BNDF_UNFLUSHED = BNDF_UNFLUSHED .OR. INITIAL_DUMP .OR. DO_BNDF
+PART_UNFLUSHED = PART_UNFLUSHED .OR. INITIAL_DUMP .OR. DO_PART
 
 ! Spreadsheet data is written here only when the Smokeview path is switched off.
 ! When WRITE_SMV is true, DUMP_MESH_OUTPUTS writes it instead.
