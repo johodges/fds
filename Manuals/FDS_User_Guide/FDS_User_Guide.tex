@@ -9811,7 +9811,7 @@ The files are written on the same clocks as their Smokeview counterparts, so \ct
 the slice output in either format. \ct{DT_VTK} overrides all of them at once when you want the
 VTKHDF output written at a different interval than the rest.
 
-By default the VTKHDF files are held open for the duration of the run and flushed every \ct{DT_FLUSH} seconds, like the other output files (Section~\ref{info:DT_DUMP}), so a run that is interrupted still leaves files that can be opened up to the last flush. Each flush ends in a file system sync, which can take longer than writing the data itself. If it slows a run, increase \ct{DT_FLUSH}, or set \ct{FLUSH_FILE_BUFFERS=F} to write the files out only when they are closed at the end of the run. Setting \ct{VTK_KEEPOPEN=F} closes and reopens the files at every output time instead, which leaves them complete on disk after each output time without a sync, at the cost of reopening them. \ct{VTK_COMPRESSION_LEVEL} sets the gzip level applied to the datasets, from 0 for none to 9; the default of 1 is chosen because the levels above it cost considerably more time than they save space. \ct{VTK_DIR} puts the VTKHDF files in a directory of their own, and defaults to \ct{RESULTS_DIR}.
+The VTKHDF files are held open for the duration of the run and written out every \ct{DT_FLUSH} seconds, like the other output files (Section~\ref{info:DT_DUMP}), so a run that is interrupted still leaves files that can be opened up to the last time they were written out. Writing them out does not wait for a file system sync, so it costs little even on a parallel file system. Set \ct{FLUSH_FILE_BUFFERS=F} to write the files out only when they are closed at the end of the run. \ct{VTK_COMPRESSION_LEVEL} sets the gzip level applied to the datasets, from 0 for none to 9; the default of 1 is chosen because the levels above it cost considerably more time than they save space. \ct{VTK_DIR} puts the VTKHDF files in a directory of their own, and defaults to \ct{RESULTS_DIR}.
 
 \newpage
 
@@ -12338,7 +12338,6 @@ Keyword                           & Type         & Description                  
 \ct{VELOCITY_ERROR_FILE}          & Logical      & Section~\ref{info:TIMING}              &           & \ct{F}                        \\ \hline
 \ct{VTK_COMPRESSION_LEVEL}        & Integer      & Section~\ref{info:VTKHDF}              &           & 1                             \\ \hline
 \ct{VTK_DIR}                      & Character    & Section~\ref{info:VTKHDF}              &           & \ct{RESULTS_DIR}              \\ \hline
-\ct{VTK_KEEPOPEN}                 & Logical      & Section~\ref{info:VTKHDF}              &           & \ct{T}                        \\ \hline
 \ct{WRITE_FORMAT}                 & Character    & Section~\ref{info:VTKHDF}              &           & \ct{'SMV'}                    \\ \hline
 \ct{WRITE_XYZ}                    & Logical      & Section~\ref{info:PL3D}                &           & \ct{F}                        \\ \hline
 \end{xltabular}
