@@ -39,9 +39,23 @@ TYPE (BOUNDARY_FILE_TYPE), POINTER :: BF
 ! 2*NMESHES arrays. odds include OBST patches, evens include GEOM patches
 INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: NCELLS_VTK, NPOINTS_VTK, NCONNECTIONS_VTK
 
+!> \brief Grid of one part of a VTKHDF UnstructuredGrid, as built for one mesh
+
+TYPE VTK_PART_TYPE
+   INTEGER :: NP=0                                       !< Number of points
+   INTEGER :: NC=0                                       !< Number of cells
+   INTEGER :: NK=0                                       !< Number of connectivity ids
+   REAL(FB), ALLOCATABLE, DIMENSION(:,:) :: VERTICES     !< Point coordinates, 3 by NP
+   REAL(FB), ALLOCATABLE, DIMENSION(:,:) :: COLORS       !< Cell colours, 3 by NC, where the file has them
+   INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: CONNECT   !< Points of each cell, numbered from 0 within the part
+   INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: OFFSETS   !< Start of each cell in CONNECT, NC+1 values from 0
+   INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: TYPES      !< VTK cell type of each cell
+END TYPE VTK_PART_TYPE
+
 INTEGER(HID_T) :: HDF_SM3D_FILE_ID, HDF_SM3D_PLIST_ID, HDF_SM3D_CRP_LIST
 INTEGER(HID_T) :: HDF_SM3D_G1,HDF_SM3D_G2,HDF_SM3D_G3,HDF_SM3D_G4,HDF_SM3D_G5,HDF_SM3D_G6,HDF_SM3D_G7 ! Group identifier
 INTEGER(HID_T) :: HDF_SM3D_COUNTER=0
+INTEGER, ALLOCATABLE, DIMENSION(:) :: HDF_SM3D_NPOINTS   ! Number of Smoke3D points of each mesh
 
 INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_FILE_ID, HDF_SLCF_PLIST_ID, HDF_SLCF_CRP_LIST
 INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_G1,HDF_SLCF_G2,HDF_SLCF_G3,HDF_SLCF_G4
@@ -49,6 +63,9 @@ INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_G5,HDF_SLCF_G6,HDF_SLCF_G7
 INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_SLCF_COUNTER
 ! Per-mesh point and cell counts for each unique slice plane
 INTEGER(IB32), ALLOCATABLE, DIMENSION(:,:) :: HDF_SLCF_G1_NCELLS, HDF_SLCF_G1_NPOINTS
+! Unique slice plane of each requested slice, and the slice's index on each mesh of this process
+INTEGER, ALLOCATABLE, DIMENSION(:) :: VTK_SLICE_PLANE
+INTEGER, ALLOCATABLE, DIMENSION(:,:) :: VTK_SLICE_INDEX
 
 INTEGER(HID_T) :: HDF_BNDF_FILE_ID, HDF_BNDF_PLIST_ID, HDF_BNDF_CRP_LIST
 INTEGER(HID_T) :: HDF_BNDF_G1,HDF_BNDF_G2,HDF_BNDF_G3,HDF_BNDF_G4,HDF_BNDF_G5,HDF_BNDF_G6,HDF_BNDF_G7 ! Group identifier
@@ -60,40 +77,35 @@ INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_PART_G5,HDF_PART_G6,HDF_PART_G7
 INTEGER(HID_T), ALLOCATABLE, DIMENSION(:) :: HDF_PART_COUNTER
 
 ! One collective data-transfer property list is shared by every VTKHDF write.  It is
-! created on first use and lives for the run.  Creating one per dataset access (the
-! previous behaviour) leaked a property list on every write of every quantity of every
-! mesh at every output time.
+! created on first use and lives for the run.
 
 INTEGER(HID_T) :: VTK_DXPL_ID=-1_HID_T
 
 
-! Chunk sizes are clamped into this range (in elements).  Chunks of one element, which
-! is what the per-time-step scalar datasets used to get, cost a B-tree entry and a
-! filter-pipeline pass each; chunks of a whole mesh blow past the chunk cache.
+! Chunk sizes (in elements).  Every chunk costs a B-tree entry and a filter pipeline pass,
+! so the datasets that grow by one value per output time use chunks of VTK_CHUNK_MIN, and
+! no chunk is longer than VTK_CHUNK_MAX, so that one fits in the chunk cache.
 
 INTEGER(HSIZE_T), PARAMETER :: VTK_CHUNK_MIN=1024_HSIZE_T, VTK_CHUNK_MAX=1048576_HSIZE_T
 
 ! Chunk length (in points) for the particle arrays.  Their length changes at every output
-! time, and they are created at the first one, when a class typically has no particles at
-! all -- deriving the chunk from that gave every particle dataset the clamp floor above,
-! so a run ended up with ten thousand chunks of 1024 points, each its own B-tree entry and
-! its own filter pipeline pass.
+! time, and a class usually has no particles at all when its file is created, so the chunk
+! is fixed rather than taken from the first output time.
 
 INTEGER, PARAMETER :: VTK_PART_CHUNK=4096
 
 ! Metadata block size (bytes) for the VTKHDF files.  HDF5 allocates metadata in blocks
 ! of this size, and whatever is left over at the end of the last block stays in the file
 ! as slack, so an oversized value costs every file a fixed lump of dead space: at 1 MB
-! the Verification/VTK cases carried more slack than data.
+! the files of the Verification/VTK cases hold more slack than data.
 
 INTEGER(HSIZE_T), PARAMETER :: VTK_META_BLOCK_SIZE=65536_HSIZE_T
 
-! Open dataset handles, keyed by the group they live in and their name.  Every append
-! used to reach its dataset by name at every output time, which costs an H5Lexists and
-! an H5Dopen -- both collective, since the file access property list asks for collective
-! metadata operations -- and an H5Dclose that evicts the dataset's chunk from the chunk
-! cache, forcing a filter pipeline round trip on the next append.  Holding the handles
-! open for the life of the file removes all three.  VTK_DSET_CACHE_PURGE closes them.
+! Open dataset handles, keyed by the group they live in and their name.  Reaching a dataset
+! by name costs an H5Lexists and an H5Dopen, both collective because the file access
+! property list asks for collective metadata operations, and closing it evicts its chunks
+! from the chunk cache, which costs a filter pipeline round trip at the next append.  The
+! handles are held open for the life of the file instead.  VTK_DSET_CACHE_PURGE closes them.
 
 INTEGER, PARAMETER :: VTK_DSET_CACHE_MAX=2048
 INTEGER, PARAMETER :: VTK_DSET_NAME_LEN=64
@@ -104,46 +116,31 @@ INTEGER :: VTK_DSET_CACHE_N=0
 
 #endif
 
-PUBLIC WRITE_PARAVIEW_STATE_FILE,EXCHANGE_NSLICE_INFO,EXCHANGE_NPATCH_INFO
+PUBLIC WRITE_PARAVIEW_STATE_FILE,EXCHANGE_NSLICE_INFO
 #ifdef WITH_HDF5
-! Everything the rest of FDS needs from the VTKHDF writers.  The HDF5 plumbing below
-! (PARALLEL_INIT_*, PARALLEL_WRITE_*, the OPEN/CLOSE/EXTEND helpers) is private now that
-! all of the VTKHDF output lives in this module.
+! Everything the rest of FDS needs from the VTKHDF writers.  The HDF5 plumbing is private.
 
-PUBLIC WRITE_VTKHDF_GEOM_FILE,DUMP_VTK_MESH_OUTPUTS_SERIES,EXCHANGE_NOBST_INFO,&
+PUBLIC WRITE_VTKHDF_GEOM_FILE,DUMP_VTK_MESH_OUTPUTS_SERIES,&
        CLOSE_VTKHDF_BNDF,CLOSE_VTKHDF_SMOKE3D,CLOSE_VTKHDF_SLICE,CLOSE_VTKHDF_PART
 #endif
 
 CONTAINS
 
 
-
 #ifdef WITH_HDF5
 
 !> \brief Build the VTK hexahedral cells spanning an entire mesh
-
 !>
-
 !> \param NM Mesh number
-
 !> \param NC Number of cells (out)
-
 !> \param NP Number of points (out)
-
 !> \param VERTICES Point coordinates, allocated here (out)
-
 !> \param CONNECT Point indices of each cell, allocated here (out)
-
 !> \param OFFSETS Where each cell starts in CONNECT, allocated here (out)
-
 !> \param VTKC_TYPE VTK cell type of each cell, allocated here (out)
-
 !>
-
 !> Connectivity is local to the mesh, as it is for every VTKHDF output, so the
-
 !> mesh becomes one partition of the assembled grid.
-
 
 SUBROUTINE BUILD_VTK_GAS_PHASE_GEOMETRY2(NM, &
                                         NC, NP, VERTICES, CONNECT, OFFSETS, VTKC_TYPE)
@@ -207,67 +204,21 @@ ENDDO
 ENDSUBROUTINE BUILD_VTK_GAS_PHASE_GEOMETRY2
 
 
-
 !> \brief Build the VTK cells covering one slice within one mesh
-
-
-
 !>
-
-
-
 !> \param NM Mesh number
-
-
-
 !> \param SL Slice to build the geometry for
-
-
-
 !> \param NTSL Terrain slice counter, used to index K_AGL_SLICE
-
-
-
 !> \param NC Number of cells (out)
-
-
-
 !> \param NP Number of points (out)
-
-
-
 !> \param VERTICES Point coordinates, allocated here (out)
-
-
-
 !> \param CONNECT Point indices of each cell, allocated here (out)
-
-
-
 !> \param OFFSETS Where each cell starts in CONNECT, allocated here (out)
-
-
-
 !> \param VTKC_TYPE VTK cell type of each cell, allocated here (out)
-
-
-
 !>
-
-
-
 !> A slice with a degenerate direction is a sheet of quadrilaterals; one with none
-
-
-
 !> is a block of hexahedra.  A terrain slice follows the ground, so its points take
-
-
-
 !> their height from K_AGL_SLICE rather than from the slice plane.
-
-
-
 
 SUBROUTINE BUILD_VTK_SLICE_GEOMETRY2(NM, SL, NTSL, &
                                         NC, NP, VERTICES, CONNECT, OFFSETS, VTKC_TYPE)
@@ -351,7 +302,7 @@ ALLOCATE(VTKC_TYPE(NC))
 IF (I2-I1==0 .OR. J2-J1==0 .OR. K2-K1==0) THEN
    !2-D slice
    ALLOCATE(CONNECT(NC*4))
-   
+
    IF (I2-I1==0) THEN
       L1=J1 ; L2=J2
       N1=K1 ; N2=K2;
@@ -362,7 +313,7 @@ IF (I2-I1==0 .OR. J2-J1==0 .OR. K2-K1==0) THEN
       L1=I1 ; L2=I2
       N1=J1 ; N2=J2;
    ENDIF
-   
+
    IFACT = 0
    DO I = 1, (L2-L1)
       DO J = 1, (N2-N1)
@@ -378,7 +329,7 @@ IF (I2-I1==0 .OR. J2-J1==0 .OR. K2-K1==0) THEN
       OFFSETS(I+1) = (I)*4_IB32
       VTKC_TYPE(I) = 8_IB8
    ENDDO
-   
+
 ELSE
    !3-D slice
    ALLOCATE(CONNECT(NC*8))
@@ -399,63 +350,33 @@ ELSE
          ENDDO
       ENDDO
    ENDDO
-   
+
    OFFSETS(1) = 0
    DO I=1,NC
       OFFSETS(I+1) = (I)*8_IB32
       VTKC_TYPE(I) = 11_IB8
    ENDDO
-   
+
 ENDIF
-         
+
 ENDSUBROUTINE BUILD_VTK_SLICE_GEOMETRY2
 
 
 !> \brief Build the VTK quadrilaterals covering one boundary patch
-
-
 !>
-
-
 !> \param NM Mesh number
-
-
 !> \param PA Patch to build the geometry for
-
-
 !> \param NCELLS Number of cells (out)
-
-
 !> \param NPOINTS Number of points (out)
-
-
 !> \param X_PTS Point x coordinates, allocated here (out)
-
-
 !> \param Y_PTS Point y coordinates, allocated here (out)
-
-
 !> \param Z_PTS Point z coordinates, allocated here (out)
-
-
 !> \param CONNECT Point indices of each cell, allocated here (out)
-
-
 !> \param OFFSETS Where each cell starts in CONNECT, allocated here (out)
-
-
 !> \param VTKC_TYPE VTK cell type of each cell, allocated here (out)
-
-
 !>
-
-
 !> The patch lies in the plane normal to PA%IOR, so which pair of mesh directions
-
-
 !> the quadrilaterals span depends on that orientation.
-
-
 
 SUBROUTINE BUILD_VTK_SOLID_PHASE_GEOMETRY(NM, PA, &
                                           NCELLS, NPOINTS, X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
@@ -536,8 +457,8 @@ ENDSUBROUTINE BUILD_VTK_SOLID_PHASE_GEOMETRY
 !>
 !> The geometry file is built from the obstruction list rather than from the boundary
 !> PATCHes.  A PATCH is only created where an obstruction face abuts a gas cell of the
-!> same mesh, so a face lying in a mesh interface plane has none and used to be left
-!> out, opening a seam in the rendered solid.  EXPOSED_FACE_INDEX marks the faces that
+!> same mesh, so a face lying in a mesh interface plane has none, and leaving it out
+!> would open a seam in the rendered solid.  EXPOSED_FACE_INDEX marks the faces that
 !> abut gas or a mesh boundary and is what the .smv file hands Smokeview, so keying off
 !> it here makes the two renderings agree.  Faces permanently covered by another
 !> obstruction stay unset and remain hidden.
@@ -614,43 +535,18 @@ END SELECT
 END SUBROUTINE SET_VTK_OBST_FACE_PATCH
 
 
-
 !> \brief Convert an FDS triangulated surface into VTK triangles
-
-
 !>
-
-
 !> \param VERTS Vertex coordinates, three per vertex
-
-
 !> \param FACES Vertex indices, three per face
-
-
 !> \param NCELLS Number of cells (out)
-
-
 !> \param NPOINTS Number of points (out)
-
-
 !> \param X_PTS Point x coordinates, allocated here (out)
-
-
 !> \param Y_PTS Point y coordinates, allocated here (out)
-
-
 !> \param Z_PTS Point z coordinates, allocated here (out)
-
-
 !> \param CONNECT Point indices of each cell, allocated here (out)
-
-
 !> \param OFFSETS Where each cell starts in CONNECT, allocated here (out)
-
-
 !> \param VTKC_TYPE VTK cell type of each cell, allocated here (out)
-
-
 
 SUBROUTINE BUILD_VTK_GEOM_GEOMETRY(VERTS, FACES, NCELLS, NPOINTS,&
                                    X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
@@ -691,48 +587,14 @@ ENDDO
 ENDSUBROUTINE BUILD_VTK_GEOM_GEOMETRY
 
 
-
-
 !> \brief Release the arrays returned by the geometry builders
-
-
-
-
 !>
-
-
-
-
 !> \param X_PTS Point x coordinates
-
-
-
-
 !> \param Y_PTS Point y coordinates
-
-
-
-
 !> \param Z_PTS Point z coordinates
-
-
-
-
 !> \param OFFSETS Where each cell starts in CONNECT
-
-
-
-
 !> \param VTKC_TYPE VTK cell type of each cell
-
-
-
-
 !> \param CONNECT Point indices of each cell
-
-
-
-
 
 SUBROUTINE DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
 
@@ -748,11 +610,6 @@ DEALLOCATE(Y_PTS)
 DEALLOCATE(Z_PTS)
 
 ENDSUBROUTINE DEALLOCATE_VTK_GAS_PHASE_GEOMETRY
-
-
-
-
-
 
 
 !> \brief Build the file-access property list used for every VTKHDF file
@@ -786,38 +643,16 @@ END SUBROUTINE GET_VTK_FAPL
 
 
 !> \brief Create a single time VTKHDF file and open its groups
-
-
 !>
-
-
 !> \param FILENAME Name of the file to create
-
-
 !> \param FILE_ID HDF5 file identifier (out)
-
-
 !> \param PLIST_ID Data transfer property list shared by writes to this file (out)
-
-
 !> \param GROUP_ID1 VTKHDF group (out)
-
-
 !> \param GROUP_ID2 VTKHDF/CellData group (out)
-
-
 !> \param GROUP_ID3 VTKHDF/FieldData group (out)
-
-
 !> \param GROUP_ID4 VTKHDF/PointData group (out)
-
-
 !>
-
-
 !> Used for output that does not vary over time, such as the geometry file.
-
-
 
 SUBROUTINE CREATE_OPEN_VTKHDF(FILENAME,&
                        FILE_ID, PLIST_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
@@ -828,23 +663,23 @@ SUBROUTINE CREATE_OPEN_VTKHDF(FILENAME,&
    INTEGER(KIND=MPI_INTEGER_KIND) :: MPI_SIZE, MPI_RANK, MPIERROR
    INTEGER(HSIZE_T) :: VER(2)
    INTEGER(HSIZE_T), DIMENSION(1) :: DATA_DIMS    ! Attribute dimension
-   
+
    CALL MPI_COMM_SIZE(MPI_COMM_WORLD, MPI_SIZE, MPIERROR)
    CALL MPI_COMM_RANK(MPI_COMM_WORLD, MPI_RANK, MPIERROR)
-   
+
    ! Setup file access property list with parallel I/O access.
    CALL GET_VTK_FAPL(PLIST_ID)
-   
+
    ! Create the file collectively.
    CALL H5FCREATE_F(FILENAME, H5F_ACC_TRUNC_F, FILE_ID, ERROR, ACCESS_PRP = PLIST_ID)
    CALL H5PCLOSE_F(PLIST_ID, ERROR)
-   
+
    ! Create VTKHDF groups
    CALL H5GCREATE_F(FILE_ID, "VTKHDF", GROUP_ID1, ERROR)
    CALL H5GCREATE_F(FILE_ID, "VTKHDF/CellData", GROUP_ID2, ERROR)
    CALL H5GCREATE_F(FILE_ID, "VTKHDF/FieldData", GROUP_ID3, ERROR)
    CALL H5GCREATE_F(FILE_ID, "VTKHDF/PointData", GROUP_ID4, ERROR)
-   
+
    ! Add VTKHDF header information
    VER = 2_HSIZE_T
    DATA_DIMS = 1_HSIZE_T
@@ -855,50 +690,20 @@ END SUBROUTINE CREATE_OPEN_VTKHDF
 
 
 !> \brief Create a time series VTKHDF file and open its groups
-
-
 !>
-
-
 !> \param FILENAME Name of the file to create
-
-
 !> \param FILE_ID HDF5 file identifier (out)
-
-
 !> \param PLIST_ID Data transfer property list shared by writes to this file (out)
-
-
 !> \param G1 VTKHDF group (out)
-
-
 !> \param G2 VTKHDF/CellData group (out)
-
-
 !> \param G3 VTKHDF/FieldData group (out)
-
-
 !> \param G4 VTKHDF/PointData group (out)
-
-
 !> \param G5 VTKHDF/Steps group (out)
-
-
 !> \param G6 VTKHDF/Steps/CellDataOffsets group (out)
-
-
 !> \param G7 VTKHDF/Steps/PointDataOffsets group (out)
-
-
 !>
-
-
 !> The Steps groups are what make the file temporal: each output time appends one
-
-
 !> entry to the arrays under them saying where that step's data begins.
-
-
 
 SUBROUTINE CREATE_OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7)
    CHARACTER(*), INTENT(IN) :: FILENAME
@@ -909,17 +714,17 @@ SUBROUTINE CREATE_OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6
    INTEGER(KIND=MPI_INTEGER_KIND) :: MPI_SIZE, MPI_RANK, MPIERROR
    INTEGER(HSIZE_T) :: VER(2)
    INTEGER(HSIZE_T), DIMENSION(1) :: DATA_DIMS    ! Attribute dimension
-   
+
    CALL MPI_COMM_SIZE(MPI_COMM_WORLD, MPI_SIZE, MPIERROR)
    CALL MPI_COMM_RANK(MPI_COMM_WORLD, MPI_RANK, MPIERROR)
-   
+
    ! Setup file access property list with parallel I/O access.
    CALL GET_VTK_FAPL(PLIST_ID)
-   
+
    ! Create the file collectively.
    CALL H5FCREATE_F(FILENAME, H5F_ACC_TRUNC_F, FILE_ID, ERROR, ACCESS_PRP = PLIST_ID)
    CALL H5PCLOSE_F(PLIST_ID, ERROR)
-   
+
    ! Create VTKHDF groups
    CALL H5GCREATE_F(FILE_ID, "VTKHDF", G1, ERROR)
    CALL H5GCREATE_F(FILE_ID, "VTKHDF/CellData", G2, ERROR)
@@ -928,13 +733,13 @@ SUBROUTINE CREATE_OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6
    CALL H5GCREATE_F(FILE_ID, "VTKHDF/Steps", G5, ERROR)
    CALL H5GCREATE_F(FILE_ID, "VTKHDF/Steps/CellDataOffsets", G6, ERROR)
    CALL H5GCREATE_F(FILE_ID, "VTKHDF/Steps/PointDataOffsets", G7, ERROR)
-   
+
    ! Add VTKHDF header information
    VER = 2_HSIZE_T
    DATA_DIMS = 1_HSIZE_T
    CALL ADD_VERSION(G1,VER(1),1,"Version",VER)
    CALL ADD_ATTRIBUTE_CHAR(G1,DATA_DIMS,"Type","UnstructuredGrid",16_SIZE_T)
-   
+
    DATA_DIMS = 1_HSIZE_T
    CALL ADD_ATTRIBUTE_INT(G5,DATA_DIMS,"NSteps",INT(NFRAMES,HID_T))
 
@@ -942,50 +747,20 @@ END SUBROUTINE CREATE_OPEN_VTKHDF_SERIES
 
 
 !> \brief Reopen an existing time series VTKHDF file and its groups
-
-
 !>
-
-
 !> \param FILENAME Name of the file to open
-
-
 !> \param FILE_ID HDF5 file identifier (out)
-
-
 !> \param PLIST_ID Data transfer property list shared by writes to this file (out)
-
-
 !> \param G1 VTKHDF group (out)
-
-
 !> \param G2 VTKHDF/CellData group (out)
-
-
 !> \param G3 VTKHDF/FieldData group (out)
-
-
 !> \param G4 VTKHDF/PointData group (out)
-
-
 !> \param G5 VTKHDF/Steps group (out)
-
-
 !> \param G6 VTKHDF/Steps/CellDataOffsets group (out)
-
-
 !> \param G7 VTKHDF/Steps/PointDataOffsets group (out)
-
-
 !>
-
-
 !> Only reached when VTK_KEEPOPEN is false, which reopens each file at every
-
-
 !> output time rather than holding it open for the run.
-
-
 
 SUBROUTINE OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7)
    CHARACTER(*), INTENT(IN) :: FILENAME
@@ -994,17 +769,17 @@ SUBROUTINE OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7)
    INTEGER(HID_T), INTENT(OUT) :: G1,G2,G3,G4,G5,G6,G7 ! Group identifier
    INTEGER  :: ERROR                    !< IO Error status.
    INTEGER(KIND=MPI_INTEGER_KIND) :: MPI_SIZE, MPI_RANK, MPIERROR
-   
+
    CALL MPI_COMM_SIZE(MPI_COMM_WORLD, MPI_SIZE, MPIERROR)
    CALL MPI_COMM_RANK(MPI_COMM_WORLD, MPI_RANK, MPIERROR)
-   
+
    ! Setup file access property list with parallel I/O access.
    CALL GET_VTK_FAPL(PLIST_ID)
-   
+
    ! Create the file collectively.
    CALL H5FOPEN_F(FILENAME, H5F_ACC_RDWR_F, FILE_ID, ERROR, ACCESS_PRP = PLIST_ID)
    CALL H5PCLOSE_F(PLIST_ID, ERROR)
-   
+
    ! Create VTKHDF groups
    CALL H5GOPEN_F(FILE_ID, "VTKHDF", G1, ERROR)
    CALL H5GOPEN_F(FILE_ID, "VTKHDF/CellData", G2, ERROR)
@@ -1013,96 +788,17 @@ SUBROUTINE OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7)
    CALL H5GOPEN_F(FILE_ID, "VTKHDF/Steps", G5, ERROR)
    CALL H5GOPEN_F(FILE_ID, "VTKHDF/Steps/CellDataOffsets", G6, ERROR)
    CALL H5GOPEN_F(FILE_ID, "VTKHDF/Steps/PointDataOffsets", G7, ERROR)
-   
+
 END SUBROUTINE OPEN_VTKHDF_SERIES
 
 
-
-!> \brief Reopen an existing single time VTKHDF file and its groups
-
-
-
-!>
-
-
-
-!> \param FILENAME Name of the file to open
-
-
-
-!> \param FILE_ID HDF5 file identifier (out)
-
-
-
-!> \param PLIST_ID Data transfer property list shared by writes to this file (out)
-
-
-
-!> \param GROUP_ID1 VTKHDF group (out)
-
-
-
-!> \param GROUP_ID2 VTKHDF/CellData group (out)
-
-
-
-!> \param GROUP_ID3 VTKHDF/FieldData group (out)
-
-
-
-!> \param GROUP_ID4 VTKHDF/PointData group (out)
-
-
-
-
-SUBROUTINE OPEN_VTKHDF(FILENAME,&
-                       FILE_ID, PLIST_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
-   CHARACTER(*), INTENT(IN) :: FILENAME
-   INTEGER(HID_T), INTENT(OUT) :: FILE_ID, PLIST_ID       ! Identifiers
-   INTEGER(HID_T), INTENT(OUT) :: GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4 ! Group identifier
-   INTEGER  :: ERROR                    !< IO Error status.
-   INTEGER(KIND=MPI_INTEGER_KIND) :: MPI_SIZE, MPI_RANK, MPIERROR
-   
-   CALL MPI_COMM_SIZE(MPI_COMM_WORLD, MPI_SIZE, MPIERROR)
-   CALL MPI_COMM_RANK(MPI_COMM_WORLD, MPI_RANK, MPIERROR)
-   
-   ! Setup file access property list with parallel I/O access.
-   CALL GET_VTK_FAPL(PLIST_ID)
-   
-   ! Create the file collectively.
-   CALL H5FOPEN_F(FILENAME, H5F_ACC_RDWR_F, FILE_ID, ERROR, ACCESS_PRP = PLIST_ID)
-   CALL H5PCLOSE_F(PLIST_ID, ERROR)
-   
-   ! Create VTKHDF groups
-   CALL H5GOPEN_F(FILE_ID, "VTKHDF", GROUP_ID1, ERROR)
-   CALL H5GOPEN_F(FILE_ID, "VTKHDF/CellData", GROUP_ID2, ERROR)
-   CALL H5GOPEN_F(FILE_ID, "VTKHDF/FieldData", GROUP_ID3, ERROR)
-   CALL H5GOPEN_F(FILE_ID, "VTKHDF/PointData", GROUP_ID4, ERROR)
-
-END SUBROUTINE OPEN_VTKHDF
-
-
 !> \brief Close a single time VTKHDF file and its groups
-
-
 !>
-
-
 !> \param FILE_ID HDF5 file identifier
-
-
 !> \param GROUP_ID1 VTKHDF group
-
-
 !> \param GROUP_ID2 VTKHDF/CellData group
-
-
 !> \param GROUP_ID3 VTKHDF/FieldData group
-
-
 !> \param GROUP_ID4 VTKHDF/PointData group
-
-
 
 SUBROUTINE CLOSE_VTKHDF(FILE_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
    INTEGER(HID_T), INTENT(IN) :: FILE_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4
@@ -1116,31 +812,18 @@ SUBROUTINE CLOSE_VTKHDF(FILE_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
 END SUBROUTINE CLOSE_VTKHDF
 
 !> \brief Close a time series VTKHDF file and its groups
-
 !>
-
 !> \param FILE_ID HDF5 file identifier
-
 !> \param G1 VTKHDF group
-
 !> \param G2 VTKHDF/CellData group
-
 !> \param G3 VTKHDF/FieldData group
-
 !> \param G4 VTKHDF/PointData group
-
 !> \param G5 VTKHDF/Steps group
-
 !> \param G6 VTKHDF/Steps/CellDataOffsets group
-
 !> \param G7 VTKHDF/Steps/PointDataOffsets group
-
 !>
-
 !> The cached dataset handles are closed first; HDF5 will not write a file out
-
 !> completely while objects inside it are still open.
-
 
 SUBROUTINE CLOSE_VTKHDF_SERIES(FILE_ID,G1,G2,G3,G4,G5,G6,G7)
    INTEGER(HID_T), INTENT(IN) :: FILE_ID, G1,G2,G3,G4,G5,G6,G7
@@ -1157,566 +840,251 @@ SUBROUTINE CLOSE_VTKHDF_SERIES(FILE_ID,G1,G2,G3,G4,G5,G6,G7)
    CALL H5FCLOSE_F(FILE_ID, ERROR)
 END SUBROUTINE CLOSE_VTKHDF_SERIES
 
-!> \brief Lengthen a slice quantity's dataset to make room for one more output time
 
+!> \brief Write the grid of a VTKHDF UnstructuredGrid file, one part per mesh or several
 !>
-
-!> \param DATANAME Name of the quantity being written
-
-!> \param II Index of the unique slice plane, which selects the file
-
-!> \param BASE_OFFSET Where this output time's data begins in the dataset (out)
-
-!> \param NCELLS Number of cells each mesh contributes (out)
-
-!> \param NPOINTS Number of points each mesh contributes (out)
-
+!> \param G1 VTKHDF group of the file
+!> \param CRP_LIST Dataset creation property list
+!> \param PLIST_ID Data transfer property list
+!> \param PARTS Grids of this process's parts, in order.  Their arrays are released here.
+!> \param COUNTS Number of points, cells and connectivity ids of every part of every process (out)
+!> \param G_CELL Group for the cell colours, when the parts have them
 !>
+!> The parts of the file are numbered mesh by mesh, with the same number of parts for every
+!> mesh, so the parts of this process follow on from those of the meshes below
+!> LOWER_MESH_INDEX.  One sum gives every process the sizes of every part, and every
+!> dataset then takes a single collective write, whatever the number of meshes.
 
-!> Every rank needs the same picture of how much each mesh contributes, so the
+SUBROUTINE WRITE_MESH_PARTS(G1,CRP_LIST,PLIST_ID,PARTS,COUNTS,G_CELL)
 
-!> per mesh counts are exchanged with MPI_ALLREDUCE rather than gathered on one
+INTEGER(HID_T), INTENT(IN) :: G1
+INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST,PLIST_ID
+TYPE(VTK_PART_TYPE), DIMENSION(:), INTENT(INOUT) :: PARTS
+INTEGER, DIMENSION(:,:), INTENT(OUT) :: COUNTS
+INTEGER(HID_T), INTENT(IN), OPTIONAL :: G_CELL
+INTEGER, DIMENSION(SIZE(PARTS)) :: P_START,P_COUNT,C_START,C_COUNT,K_START,K_COUNT,O_START,O_COUNT
+INTEGER, DIMENSION(SIZE(COUNTS,2)) :: N_POINTS,N_CELLS,N_CONN,N_OFFSETS
+INTEGER, DIMENSION(1) :: B_START,B_COUNT
+INTEGER :: N_PARTS,N_LOCAL,FIRST,I,N,NB,IP,IC,IK,IO,IERR
+INTEGER(HSIZE_T) :: BASE
+TYPE(VTK_PART_TYPE) :: ALL
 
-!> rank and scattered back.
+N_PARTS = SIZE(COUNTS,2)
+N_LOCAL = SIZE(PARTS)
+FIRST   = (LOWER_MESH_INDEX-1)*(N_PARTS/NMESHES)
 
+COUNTS = 0
+DO I=1,N_LOCAL
+   COUNTS(:,FIRST+I) = (/PARTS(I)%NP,PARTS(I)%NC,PARTS(I)%NK/)
+ENDDO
+IF (N_MPI_PROCESSES>1) CALL MPI_ALLREDUCE(MPI_IN_PLACE,COUNTS,3*N_PARTS,MPI_INTEGER,MPI_SUM,MPI_COMM_WORLD,IERR)
+N_POINTS  = COUNTS(1,:)
+N_CELLS   = COUNTS(2,:)
+N_CONN    = COUNTS(3,:)
+N_OFFSETS = N_CELLS + 1
 
-SUBROUTINE EXTEND_SLICE_VTKHDF(DATANAME, II, BASE_OFFSET, NCELLS, NPOINTS)
-   CHARACTER(*), INTENT(IN) :: DATANAME
-   INTEGER, INTENT(IN) :: II
-   !INTEGER(HID_T) :: CRP_LIST       ! Identifiers
-   INTEGER(HID_T) :: DSET_ID    ! Dataset identifiers
-   INTEGER :: NPOINTS_TOTAL, NCELLS_TOTAL
-   INTEGER(IB32), DIMENSION(1:NMESHES), INTENT(OUT) :: NPOINTS, NCELLS
-   INTEGER :: NCELLS_MAX, NPOINTS_MAX
-   INTEGER :: NM,ERROR
-   INTEGER(HSIZE_T), DIMENSION(1) :: NPOINTS_MAX_ARRAY(1), NPOINTS_TOTAL_ARRAY(1)
-   INTEGER(HSIZE_T), DIMENSION(1) :: SIZE1, MDIM, CDIM, DDIM
-   INTEGER(HSIZE_T), INTENT(OUT) :: BASE_OFFSET
-   INTEGER(HID_T) :: DATASPACE
-   !INTEGER(HSIZE_T), DIMENSION(1) :: START1(1)
+! Where the parts of this process go in each dataset, and the parts gathered into one buffer per dataset
 
-   ! Read number of cells
-   !CALL H5DOPEN_F(HDF_SLCF_G1(II), "NumberOfCells", DSET_ID, ERROR)
-   !START1 = NMESHES
-   !CALL H5DREAD_F(DSET_ID, H5T_STD_I32LE, NCELLS, START1, ERROR)
-   !CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-   NCELLS = HDF_SLCF_G1_NCELLS(II,1:NMESHES)
+DO I=1,N_LOCAL
+   N = FIRST + I
+   P_START(I) = SUM(N_POINTS(1:N-1)) ; P_COUNT(I) = N_POINTS(N)
+   C_START(I) = SUM(N_CELLS(1:N-1))  ; C_COUNT(I) = N_CELLS(N)
+   K_START(I) = SUM(N_CONN(1:N-1))   ; K_COUNT(I) = N_CONN(N)
+   O_START(I) = C_START(I) + N - 1   ; O_COUNT(I) = N_OFFSETS(N)
+ENDDO
 
-   ! Read number of points
-   !CALL H5DOPEN_F(HDF_SLCF_G1(II), "NumberOfPoints", DSET_ID, ERROR)
-   !CALL H5DREAD_F(DSET_ID, H5T_STD_I32LE, NPOINTS, START1, ERROR)
-   !CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-   NPOINTS = HDF_SLCF_G1_NPOINTS(II,1:NMESHES)
+ALLOCATE(ALL%VERTICES(3,MAX(1,SUM(P_COUNT))),ALL%CONNECT(MAX(1,SUM(K_COUNT))),ALL%OFFSETS(SUM(O_COUNT)),&
+         ALL%TYPES(MAX(1,SUM(C_COUNT))))
+IF (PRESENT(G_CELL)) ALLOCATE(ALL%COLORS(3,MAX(1,SUM(C_COUNT))))
+IP = 0 ; IC = 0 ; IK = 0 ; IO = 0
+DO I=1,N_LOCAL
+   ASSOCIATE (P=>PARTS(I))
+      IF (P%NP>0) ALL%VERTICES(:,IP+1:IP+P%NP) = P%VERTICES(:,1:P%NP)
+      IF (P%NK>0) ALL%CONNECT(IK+1:IK+P%NK) = P%CONNECT(1:P%NK)
+      IF (P%NC>0) THEN
+         ALL%OFFSETS(IO+1:IO+P%NC+1) = P%OFFSETS(1:P%NC+1)
+         ALL%TYPES(IC+1:IC+P%NC) = P%TYPES(1:P%NC)
+         IF (PRESENT(G_CELL)) ALL%COLORS(:,IC+1:IC+P%NC) = P%COLORS(:,1:P%NC)
+      ELSE
+         ALL%OFFSETS(IO+1) = 0
+      ENDIF
+      IP = IP + P%NP ; IC = IC + P%NC ; IK = IK + P%NK ; IO = IO + P%NC + 1
+      IF (ALLOCATED(P%VERTICES)) DEALLOCATE(P%VERTICES)
+      IF (ALLOCATED(P%CONNECT))  DEALLOCATE(P%CONNECT)
+      IF (ALLOCATED(P%OFFSETS))  DEALLOCATE(P%OFFSETS)
+      IF (ALLOCATED(P%TYPES))    DEALLOCATE(P%TYPES)
+      IF (ALLOCATED(P%COLORS))   DEALLOCATE(P%COLORS)
+   END ASSOCIATE
+ENDDO
 
-   NPOINTS_TOTAL=0
-   NCELLS_TOTAL=0
-   NCELLS_MAX = 0
-   NPOINTS_MAX = 0
-   
-   MESH_LOOP_HDF_COUNT: DO NM=1,NMESHES
-      NPOINTS_TOTAL = NPOINTS_TOTAL + NPOINTS(NM) !+ NVERTS*3
-      NCELLS_TOTAL = NCELLS_TOTAL + NCELLS(NM) !+ NFACES*3
-      NCELLS_MAX = MAX(NCELLS_MAX,NCELLS(NM))
-      NPOINTS_MAX = MAX(NPOINTS_MAX,NPOINTS(NM))
-   ENDDO MESH_LOOP_HDF_COUNT
-   
-   NPOINTS_MAX_ARRAY(1) = INT(NPOINTS_MAX, HSIZE_T)
-   NPOINTS_TOTAL_ARRAY(1) = INT(NPOINTS_TOTAL, HSIZE_T)
-   MDIM = (/H5S_UNLIMITED_F/)
-   DDIM = (/0_HSIZE_T/)
-   CALL PARALLEL_INIT_F32(HDF_SLCF_G4(II), TRIM(DATANAME), HDF_SLCF_CRP_LIST(II), 1,&
-      NPOINTS_MAX_ARRAY, DDIM, DSET_ID, HDF_SLCF_PLIST_ID(II), MDIM)
-   
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE, CDIM, MDIM, ERROR)
-   SIZE1 = CDIM(1)+NPOINTS_TOTAL_ARRAY(1)
-   BASE_OFFSET = CDIM(1)
-   CALL H5DSET_EXTENT_F(DSET_ID, SIZE1, ERROR)
-   CALL H5SCLOSE_F(DATASPACE, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-   
-END SUBROUTINE EXTEND_SLICE_VTKHDF
+NB = 0
+IF (MY_RANK==0) NB = 1
+B_START = 0
+B_COUNT = N_PARTS
+CALL APPEND_BLOCKS(G1,'NumberOfPoints',N_PARTS,N_PARTS,NB,B_START,B_COUNT,CRP_LIST,PLIST_ID,BASE,IDATA=N_POINTS)
+CALL APPEND_BLOCKS(G1,'NumberOfCells',N_PARTS,N_PARTS,NB,B_START,B_COUNT,CRP_LIST,PLIST_ID,BASE,IDATA=N_CELLS)
+CALL APPEND_BLOCKS(G1,'NumberOfConnectivityIds',N_PARTS,N_PARTS,NB,B_START,B_COUNT,CRP_LIST,PLIST_ID,BASE,IDATA=N_CONN)
 
+CALL APPEND_POINTS(G1,'Points',VTK_STEP_CHUNK(N_POINTS),SUM(N_POINTS),N_LOCAL,P_START,P_COUNT,CRP_LIST,PLIST_ID,&
+                   ALL%VERTICES)
+CALL APPEND_BLOCKS(G1,'Connectivity',VTK_STEP_CHUNK(N_CONN),SUM(N_CONN),N_LOCAL,K_START,K_COUNT,CRP_LIST,PLIST_ID,BASE,&
+                   IDATA=ALL%CONNECT)
+CALL APPEND_BLOCKS(G1,'Offsets',VTK_STEP_CHUNK(N_OFFSETS),SUM(N_OFFSETS),N_LOCAL,O_START,O_COUNT,CRP_LIST,PLIST_ID,BASE,&
+                   IDATA=ALL%OFFSETS)
+CALL APPEND_BLOCKS(G1,'Types',VTK_STEP_CHUNK(N_CELLS),SUM(N_CELLS),N_LOCAL,C_START,C_COUNT,CRP_LIST,PLIST_ID,BASE,&
+                   BDATA=ALL%TYPES)
+IF (PRESENT(G_CELL)) CALL APPEND_POINTS(G_CELL,'Color',VTK_STEP_CHUNK(N_CELLS),SUM(N_CELLS),N_LOCAL,C_START,C_COUNT,&
+                                        CRP_LIST,PLIST_ID,ALL%COLORS)
 
-!> \brief Write every staged boundary-data block in a single collective operation
-
-SUBROUTINE WRITE_VTKHDF_BNDF_DATA_MULTI(DATASET,GROUP_ID,N_BLK,BLK_START,BLK_COUNT,DATA)
-   CHARACTER(*), INTENT(IN) :: DATASET
-   INTEGER(HID_T), INTENT(IN) :: GROUP_ID
-   INTEGER, INTENT(IN) :: N_BLK
-   INTEGER, DIMENSION(:), INTENT(IN) :: BLK_START, BLK_COUNT
-   REAL(FB), DIMENSION(*), INTENT(IN) :: DATA
-   INTEGER(HID_T) :: DSET_ID, MEMSPACE, DATASPACE
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1, EXTENT1
-   INTEGER(HSIZE_T) :: NLOC
-   INTEGER :: I, ERROR
-
-   START1 = 0_HSIZE_T
-   EXTENT1 = 0_HSIZE_T
-   CALL PARALLEL_INIT_F32(GROUP_ID, DATASET, HDF_BNDF_CRP_LIST, 1,&
-      START1, EXTENT1, DSET_ID, HDF_BNDF_PLIST_ID)
-
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SSELECT_NONE_F(DATASPACE, ERROR)
-
-   NLOC = 0_HSIZE_T
-   DO I=1,N_BLK
-      IF (BLK_COUNT(I)<=0) CYCLE
-      START1  = INT(BLK_START(I),HSIZE_T)
-      EXTENT1 = INT(BLK_COUNT(I),HSIZE_T)
-      CALL H5SSELECT_HYPERSLAB_F(DATASPACE, H5S_SELECT_OR_F, START1, EXTENT1, ERROR)
-      NLOC = NLOC + EXTENT1(1)
-   ENDDO
-
-   EXTENT1 = NLOC
-   CALL H5SCREATE_SIMPLE_F(1, EXTENT1, MEMSPACE, ERROR)
-   IF (NLOC==0_HSIZE_T) CALL H5SSELECT_NONE_F(MEMSPACE, ERROR)
-   CALL H5DWRITE_F(DSET_ID, H5T_IEEE_F32LE, DATA, EXTENT1, ERROR, &
-                   MEM_SPACE_ID = MEMSPACE, FILE_SPACE_ID = DATASPACE, XFER_PRP = HDF_BNDF_PLIST_ID)
-
-   CALL H5SCLOSE_F(MEMSPACE, ERROR)
-   CALL H5SCLOSE_F(DATASPACE, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-
-END SUBROUTINE WRITE_VTKHDF_BNDF_DATA_MULTI
+END SUBROUTINE WRITE_MESH_PARTS
 
 
-!> \brief Lengthen the boundary file's datasets to make room for one more output time
-
-
+!> \brief Build the part of mesh NM made of obstruction faces
 !>
+!> \param NM Mesh number
+!> \param DRAWN_FACES Take every drawn face of every obstruction, with its colour, rather than the boundary patches
+!> \param P The part (out)
+!>
+!> The faces are counted on a first pass and copied on a second, one quadrilateral per wall cell.
 
+SUBROUTINE BUILD_OBST_PART(NM,DRAWN_FACES,P)
 
-!> \param BASE_OFFSET_CELLS Where this output time's cell data begins (out)
+INTEGER, INTENT(IN) :: NM
+LOGICAL, INTENT(IN) :: DRAWN_FACES
+TYPE(VTK_PART_TYPE), INTENT(OUT) :: P
+TYPE(MESH_TYPE), POINTER :: M
+TYPE(OBSTRUCTION_TYPE), POINTER :: OB
+TYPE(PATCH_TYPE), TARGET :: OB_PATCH
+TYPE(PATCH_TYPE), POINTER :: PA
+REAL(FB), ALLOCATABLE, DIMENSION(:) :: X_PTS,Y_PTS,Z_PTS
+INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: CONNECT,OFFSETS
+INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: TYPES
+REAL(FB) :: COLOR(3)
+INTEGER :: PASS,N,N_FACES,IOR,NC,NP,I
 
+CALL POINT_TO_MESH(NM)
+M => MESHES(NM)
+N_FACES = M%N_PATCH
+IF (DRAWN_FACES) N_FACES = 6*M%N_OBST
 
-!> \param BASE_OFFSET_PTS Where this output time's point data begins (out)
-
-
-
-SUBROUTINE EXTEND_BNDF_VTKHDF(BASE_OFFSET_CELLS, BASE_OFFSET_PTS)
-   TYPE (BOUNDARY_FILE_TYPE), POINTER :: BF
-   INTEGER(HID_T) :: DSET_ID    ! Dataset identifiers
-   INTEGER :: NF,ERROR
-   INTEGER(HSIZE_T), DIMENSION(1) :: SIZE1, MDIM, CDIM
-   INTEGER(HSIZE_T), INTENT(OUT) :: BASE_OFFSET_CELLS, BASE_OFFSET_PTS
-   INTEGER(HID_T) :: DATASPACE
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1(1), EXTENT1(1)
-
-EXTEND_LOOP: DO NF=1,N_BNDF
-   BF => BOUNDARY_FILE(NF)
-   MDIM = (/H5S_UNLIMITED_F/)
-   START1=0
-   EXTENT1=0
-   IF (BF%CELL_CENTERED) THEN
-      CALL PARALLEL_INIT_F32(HDF_BNDF_G2, BF%SMOKEVIEW_LABEL(1:30), HDF_BNDF_CRP_LIST, 1,&
-         START1, EXTENT1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM) ! Open cell centered to read
-   ELSE
-      CALL PARALLEL_INIT_F32(HDF_BNDF_G4, BF%SMOKEVIEW_LABEL(1:30), HDF_BNDF_CRP_LIST, 1,&
-         START1, EXTENT1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM) ! Open nodal to read
+PASS_LOOP: DO PASS=1,2
+   IF (PASS==2) THEN
+      ALLOCATE(P%VERTICES(3,P%NP),P%CONNECT(P%NK),P%OFFSETS(P%NC+1),P%TYPES(P%NC))
+      IF (DRAWN_FACES) ALLOCATE(P%COLORS(3,P%NC))
+      P%OFFSETS(1) = 0
+      P%NP = 0 ; P%NC = 0 ; P%NK = 0
    ENDIF
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE, CDIM, MDIM, ERROR)
-   IF (BF%CELL_CENTERED) THEN
-      SIZE1 = CDIM(1)+SUM(NCELLS_VTK)
-      BASE_OFFSET_CELLS = CDIM(1)
-   ELSE
-      SIZE1 = CDIM(1)+SUM(NPOINTS_VTK)
-      BASE_OFFSET_PTS = CDIM(1)
-   ENDIF
-   CALL H5DSET_EXTENT_F(DSET_ID, SIZE1, ERROR)
-   CALL H5SCLOSE_F(DATASPACE, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-ENDDO EXTEND_LOOP
-   
-END SUBROUTINE EXTEND_BNDF_VTKHDF
+   FACE_LOOP: DO N=1,N_FACES
+      IF (DRAWN_FACES) THEN
+         OB => M%OBSTRUCTION((N-1)/6+1)
+         IOR = MOD(N-1,6) - 3
+         IF (IOR>=0) IOR = IOR + 1
+         IF (.NOT.VTK_OBST_FACE_DRAWN(OB,IOR)) CYCLE FACE_LOOP
+         CALL SET_VTK_OBST_FACE_PATCH(OB,IOR,OB_PATCH)
+         PA => OB_PATCH
+      ELSE
+         PA => M%PATCH(N)
+         IF (PA%OBST_INDEX<=0) CYCLE FACE_LOOP
+      ENDIF
+      CALL BUILD_VTK_SOLID_PHASE_GEOMETRY(NM,PA,NC,NP,X_PTS,Y_PTS,Z_PTS,CONNECT,OFFSETS,TYPES)
+      IF (PASS==2) THEN
+         P%VERTICES(1,P%NP+1:P%NP+NP) = X_PTS(1:NP)
+         P%VERTICES(2,P%NP+1:P%NP+NP) = Y_PTS(1:NP)
+         P%VERTICES(3,P%NP+1:P%NP+NP) = Z_PTS(1:NP)
+         P%CONNECT(P%NK+1:P%NK+4*NC) = CONNECT(1:4*NC) + P%NP
+         P%OFFSETS(P%NC+2:P%NC+NC+1) = OFFSETS(1:NC) + P%NK
+         P%TYPES(P%NC+1:P%NC+NC) = TYPES(1:NC)
+         IF (DRAWN_FACES) THEN
+            IF (OB%RGB(1)==-1) THEN
+               COLOR = REAL(SURFACE(OB%SURF_INDEX(IOR))%RGB,FB)/255._FB
+            ELSE
+               COLOR = REAL(OB%RGB,FB)/255._FB
+            ENDIF
+            DO I=P%NC+1,P%NC+NC
+               P%COLORS(:,I) = COLOR
+            ENDDO
+         ENDIF
+      ENDIF
+      P%NP = P%NP + NP
+      P%NC = P%NC + NC
+      P%NK = P%NK + 4*NC
+      CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,TYPES,CONNECT)
+   ENDDO FACE_LOOP
+ENDDO PASS_LOOP
+
+END SUBROUTINE BUILD_OBST_PART
 
 
-
-!> \brief Lengthen a Smoke3D quantity's dataset to make room for one more output time
-
-
-
+!> \brief Build the part of mesh NM made of the triangulated faces of complex geometry
 !>
+!> \param NM Mesh number
+!> \param WITH_COLORS Colour each triangle by its surface
+!> \param P The part (out), empty when the mesh cuts no GEOM
 
+SUBROUTINE BUILD_CFACE_PART(NM,WITH_COLORS,P)
 
+INTEGER, INTENT(IN) :: NM
+LOGICAL, INTENT(IN) :: WITH_COLORS
+TYPE(VTK_PART_TYPE), INTENT(OUT) :: P
+INTEGER :: NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS,I
+INTEGER, ALLOCATABLE, DIMENSION(:) :: LOCATIONS,FACES,SURFIND,GEOMIND
+REAL(FB), ALLOCATABLE, DIMENSION(:) :: VERTS,X_PTS,Y_PTS,Z_PTS
+INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: OFFSETS
 
-!> \param DATANAME Name of the quantity being written
+IF (MESHES(NM)%N_INTERNAL_CFACE_CELLS<=0) RETURN
+CALL POINT_TO_MESH(NM)
+CALL GET_GEOMSIZES('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS)
+IF (NVERTS<=0 .OR. NFACES<=0) RETURN
 
+ALLOCATE(VERTS(3*NVERTS),FACES(3*NFACES),LOCATIONS(NFACES),SURFIND(NFACES),GEOMIND(NFACES))
+CALL GET_GEOMINFO('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS,&
+                  VERTS,FACES,LOCATIONS,SURFIND=SURFIND,GEOMIND=GEOMIND)
+CALL BUILD_VTK_GEOM_GEOMETRY(VERTS,FACES,P%NC,P%NP,X_PTS,Y_PTS,Z_PTS,P%CONNECT,OFFSETS,P%TYPES)
+P%NK = 3*P%NC
 
-
-!> \param BASE_OFFSET Where this output time's data begins in the dataset (out)
-
-
-
-
-SUBROUTINE EXTEND_SMOKE3D_VTKHDF(DATANAME, BASE_OFFSET)
-   CHARACTER(*), INTENT(IN) :: DATANAME
-   !INTEGER(HID_T) :: CRP_LIST       ! Identifiers
-   INTEGER(HID_T) :: DSET_ID    ! Dataset identifiers
-   INTEGER :: NPOINTS_TOTAL, NCELLS_TOTAL, NOFFSETS_TOTAL
-   INTEGER :: NPOINTS, NCELLS
-   INTEGER :: NCONN_TOTAL, NPIECES
-   INTEGER :: NOFFSETS_ACCUM, NCONN_ACCUM, NPIECES_ACCUM, NCELLS_ACCUM, NPOINTS_ACCUM !, NFACES
-   INTEGER :: NCONN_MAX, NOFFSETS_MAX, NCELLS_MAX, NPOINTS_MAX
-   INTEGER :: NM,ERROR
-   INTEGER, DIMENSION(1:N_MPI_PROCESSES) :: MESHES_PER_PROCESS
-   !INTEGER :: N_WRITTEN
-   INTEGER(HSIZE_T), DIMENSION(1) :: NPOINTS_MAX_ARRAY(1), NPOINTS_TOTAL_ARRAY(1)
-   INTEGER(HSIZE_T), DIMENSION(1) :: SIZE1, MDIM, CDIM, DDIM
-   INTEGER(HSIZE_T), INTENT(OUT) :: BASE_OFFSET
-   INTEGER(HID_T) :: DATASPACE
-
-
-   DO NM=1,N_MPI_PROCESSES
-      MESHES_PER_PROCESS(NM) = 0
+ALLOCATE(P%VERTICES(3,P%NP),P%OFFSETS(P%NC+1))
+P%VERTICES(1,:) = X_PTS(1:P%NP)
+P%VERTICES(2,:) = Y_PTS(1:P%NP)
+P%VERTICES(3,:) = Z_PTS(1:P%NP)
+P%OFFSETS(1) = 0
+P%OFFSETS(2:P%NC+1) = OFFSETS(1:P%NC)
+IF (WITH_COLORS) THEN
+   ALLOCATE(P%COLORS(3,P%NC))
+   DO I=1,P%NC
+      P%COLORS(:,I) = REAL(SURFACE(SURFIND(I))%RGB,FB)/255._FB
    ENDDO
-   
-   NPOINTS_TOTAL=0
-   NCELLS_TOTAL=0
-   NCELLS_ACCUM=0
-   NPOINTS_ACCUM=0
-   NOFFSETS_TOTAL=0
-   NOFFSETS_ACCUM = 0
-   NCONN_TOTAL = 0
-   NPIECES = 0
-   NCONN_ACCUM = 0
-   NPIECES_ACCUM = 0
-   NCELLS_MAX = 0
-   NPOINTS_MAX = 0
-   NCONN_MAX = 0
-   NOFFSETS_MAX = 0
-   
-   MESH_LOOP_HDF_COUNT: DO NM=1,NMESHES
-      NCELLS = MESHES(NM)%NC
-      NPOINTS = MESHES(NM)%NP
-      NPOINTS_TOTAL = NPOINTS_TOTAL + NPOINTS !+ NVERTS*3
-      NCELLS_TOTAL = NCELLS_TOTAL + NCELLS !+ NFACES*3
-      NOFFSETS_TOTAL = NOFFSETS_TOTAL + NCELLS + 1
-      NCONN_TOTAL = NCONN_TOTAL + NCELLS*8
-      NPIECES = NPIECES + 1
-      NCELLS_MAX = MAX(NCELLS_MAX,NCELLS)
-      NPOINTS_MAX = MAX(NPOINTS_MAX,NPOINTS)
-      NOFFSETS_MAX = MAX(NOFFSETS_MAX,NCELLS + 1)
-      NCONN_MAX = MAX(NCONN_MAX,NCELLS*8)
-      MESHES_PER_PROCESS(PROCESS(NM)+1) = MESHES_PER_PROCESS(PROCESS(NM)+1) + 1
-   ENDDO MESH_LOOP_HDF_COUNT
-   
-   ! Data Quantity
-   NPOINTS_MAX_ARRAY(1) = INT(NPOINTS_MAX, HSIZE_T)
-   NPOINTS_TOTAL_ARRAY(1) = INT(NPOINTS_TOTAL, HSIZE_T)
-   MDIM = (/H5S_UNLIMITED_F/)
-   DDIM = (/0_HSIZE_T/)
-   CALL PARALLEL_INIT_U8(HDF_SM3D_G4, TRIM(DATANAME), HDF_SM3D_CRP_LIST, 1,&
-      NPOINTS_MAX_ARRAY, DDIM, DSET_ID, HDF_SM3D_PLIST_ID, MDIM) ! Values = Timesteps
-   
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE, CDIM, MDIM, ERROR)
-   SIZE1 = CDIM(1)+NPOINTS_TOTAL_ARRAY(1)
-   BASE_OFFSET = CDIM(1)
-   CALL H5DSET_EXTENT_F(DSET_ID, SIZE1, ERROR)
-   CALL H5SCLOSE_F(DATASPACE, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-   
-END SUBROUTINE EXTEND_SMOKE3D_VTKHDF
+ENDIF
+
+DEALLOCATE(VERTS,FACES,LOCATIONS,SURFIND,GEOMIND,X_PTS,Y_PTS,Z_PTS,OFFSETS)
+
+END SUBROUTINE BUILD_CFACE_PART
 
 
-
-!> \brief Write every locally owned mesh's Smoke3D data in a single collective operation
-
-SUBROUTINE ADD_DATA_TO_SMOKE3D_VTKHDF_MULTI(DATANAME,DATA,BASE_OFFSET,N_LOCAL,WRITE_NM)
-   CHARACTER(*), INTENT(IN) :: DATANAME
-   INTEGER(IB8), DIMENSION(*), INTENT(IN) :: DATA
-   INTEGER(HSIZE_T), INTENT(IN) :: BASE_OFFSET
-   INTEGER, INTENT(IN) :: N_LOCAL
-   INTEGER, DIMENSION(:), INTENT(IN) :: WRITE_NM
-   INTEGER(HID_T) :: DSET_ID, MEMSPACE, DATASPACE
-   INTEGER(HSIZE_T) :: OFFSET_ACCUM(NMESHES), NPOINTS_MAX, NPOINTS_TOTAL, NLOC
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1, EXTENT1, MDIM
-   INTEGER :: NM, I, ERROR
-
-   NPOINTS_TOTAL = 0_HSIZE_T
-   NPOINTS_MAX = 0_HSIZE_T
-   DO NM=1,NMESHES
-      OFFSET_ACCUM(NM) = NPOINTS_TOTAL
-      NPOINTS_TOTAL = NPOINTS_TOTAL + INT(MESHES(NM)%NP,HSIZE_T)
-      NPOINTS_MAX = MAX(NPOINTS_MAX,INT(MESHES(NM)%NP,HSIZE_T))
-   ENDDO
-
-   MDIM = (/H5S_UNLIMITED_F/)
-   START1 = NPOINTS_MAX
-   EXTENT1 = 0_HSIZE_T
-   CALL PARALLEL_INIT_U8(HDF_SM3D_G4, TRIM(DATANAME), HDF_SM3D_CRP_LIST, 1,&
-      START1, EXTENT1, DSET_ID, HDF_SM3D_PLIST_ID, MDIM)
-
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SSELECT_NONE_F(DATASPACE, ERROR)
-
-   NLOC = 0_HSIZE_T
-   DO I=1,N_LOCAL
-      NM = WRITE_NM(I)
-      START1  = OFFSET_ACCUM(NM) + BASE_OFFSET
-      EXTENT1 = INT(MESHES(NM)%NP,HSIZE_T)
-      IF (EXTENT1(1)==0_HSIZE_T) CYCLE
-      CALL H5SSELECT_HYPERSLAB_F(DATASPACE, H5S_SELECT_OR_F, START1, EXTENT1, ERROR)
-      NLOC = NLOC + EXTENT1(1)
-   ENDDO
-
-   EXTENT1 = NLOC
-   CALL H5SCREATE_SIMPLE_F(1, EXTENT1, MEMSPACE, ERROR)
-   IF (NLOC==0_HSIZE_T) CALL H5SSELECT_NONE_F(MEMSPACE, ERROR)
-   CALL H5DWRITE_F(DSET_ID, H5T_STD_U8LE, DATA, EXTENT1, ERROR, &
-                   MEM_SPACE_ID = MEMSPACE, FILE_SPACE_ID = DATASPACE, XFER_PRP = HDF_SM3D_PLIST_ID)
-
-   CALL H5SCLOSE_F(MEMSPACE, ERROR)
-   CALL H5SCLOSE_F(DATASPACE, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-
-END SUBROUTINE ADD_DATA_TO_SMOKE3D_VTKHDF_MULTI
-
-
-
-
-
-
-!> \brief Create the Smoke3D VTKHDF file and write the grid it will refer to
-
-
-
-
-
-
-!>
-
-
-
-
-
-
-!> The grid does not change over the run, so it is written once here and every
-
-
-
-
-
-
-!> output time's Steps entry points back at it.
-
-
-
-
-
-
+!> \brief Create the Smoke3D VTKHDF file and write its grid, one part per mesh
 
 SUBROUTINE INITIALIZE_VTKHDF_SMOKE3D()
-   CHARACTER(FN_LENGTH)   :: FILENAME
-   INTEGER(HID_T) :: CRP_LIST       ! Identifiers
-   INTEGER(HID_T) :: DSET_ID_CON, DSET_ID_NCELLS, DSET_ID_NCON    ! Dataset identifiers
-   INTEGER(HID_T) :: DSET_ID_NPTS, DSET_ID_OFF, DSET_ID_PTS, DSET_ID_TYP       ! Dataset identifiers
-   INTEGER :: NPOINTS_TOTAL, NCELLS_TOTAL, NOFFSETS_TOTAL
-   INTEGER :: NPOINTS, NCELLS
-   INTEGER :: NCONN_TOTAL, NPIECES
-   INTEGER :: NOFFSETS_ACCUM, NCONN_ACCUM, NPIECES_ACCUM, NCELLS_ACCUM, NPOINTS_ACCUM !, NFACES
-   INTEGER :: NCONN_MAX, NOFFSETS_MAX, NCELLS_MAX, NPOINTS_MAX
-   INTEGER :: NM, ERROR
-   TYPE (MESH_TYPE), POINTER :: M
-   REAL(FB), ALLOCATABLE, DIMENSION(:,:) :: VERTICES
-   INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: CONNECT, OFFSETS
-   INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: VTKC_TYPE
-   INTEGER, DIMENSION(1:N_MPI_PROCESSES) :: MESHES_PER_PROCESS
-   INTEGER :: N_WRITTEN
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1(1), EXTENT1(1), START2(2), EXTENT2(2)
-   INTEGER(IB32), DIMENSION(1) :: IDATA_OUT1(1)
-   REAL(FB), DIMENSION(1) :: RDATA_OUT3(3)
-   WRITE(FILENAME,'(A,A,A)') "",TRIM(VTK_DIR)//TRIM(CHID),'_SM3D.vtkhdf'
-   DO NM=1,N_MPI_PROCESSES
-      MESHES_PER_PROCESS(NM) = 0
-   ENDDO
-   
-   NPOINTS_TOTAL=0
-   NCELLS_TOTAL=0
-   NCELLS_ACCUM=0
-   NPOINTS_ACCUM=0
-   NOFFSETS_TOTAL=0
-   NOFFSETS_ACCUM = 0
-   NCONN_TOTAL = 0
-   NPIECES = 0
-   NCONN_ACCUM = 0
-   NPIECES_ACCUM = 0
-   NCELLS_MAX = 0
-   NPOINTS_MAX = 0
-   NCONN_MAX = 0
-   NOFFSETS_MAX = 0
-   N_WRITTEN=0
-   
-   MESH_LOOP_HDF_COUNT: DO NM=1,NMESHES
-      NCELLS = MESHES(NM)%NC
-      NPOINTS = MESHES(NM)%NP
-      NPOINTS_TOTAL = NPOINTS_TOTAL + NPOINTS !+ NVERTS*3
-      NCELLS_TOTAL = NCELLS_TOTAL + NCELLS !+ NFACES*3
-      NOFFSETS_TOTAL = NOFFSETS_TOTAL + NCELLS + 1
-      NCONN_TOTAL = NCONN_TOTAL + NCELLS*8
-      NPIECES = NPIECES + 1
-      NCELLS_MAX = MAX(NCELLS_MAX,NCELLS)
-      NPOINTS_MAX = MAX(NPOINTS_MAX,NPOINTS)
-      NOFFSETS_MAX = MAX(NOFFSETS_MAX,NCELLS + 1)
-      NCONN_MAX = MAX(NCONN_MAX,NCELLS*8)
-      MESHES_PER_PROCESS(PROCESS(NM)+1) = MESHES_PER_PROCESS(PROCESS(NM)+1) + 1
-   ENDDO MESH_LOOP_HDF_COUNT
-   
-   ! Initialize HDF5 datafiles
-   CALL CREATE_OPEN_VTKHDF_SERIES(FILENAME,HDF_SM3D_FILE_ID,HDF_SM3D_PLIST_ID,&
-      HDF_SM3D_G1,HDF_SM3D_G2,HDF_SM3D_G3,HDF_SM3D_G4,HDF_SM3D_G5,HDF_SM3D_G6,HDF_SM3D_G7)
-   
-   START1 = NCONN_MAX
-   EXTENT1 = NCONN_TOTAL
-   CALL PARALLEL_INIT_I32(HDF_SM3D_G1, TRIM("Connectivity"), CRP_LIST, 1, START1, EXTENT1,&
-      DSET_ID_CON, HDF_SM3D_PLIST_ID) ! Connectivity
-   START1 = NPIECES
-   EXTENT1 = NPIECES
-   CALL PARALLEL_INIT_I32(HDF_SM3D_G1, TRIM("NumberOfCells"), CRP_LIST, 1, START1, EXTENT1,&
-      DSET_ID_NCELLS, HDF_SM3D_PLIST_ID) ! NumberOfCells
-   CALL PARALLEL_INIT_I32(HDF_SM3D_G1, TRIM("NumberOfPoints"), CRP_LIST, 1, START1, EXTENT1,&
-      DSET_ID_NPTS, HDF_SM3D_PLIST_ID) ! NumberOfPoints
-   CALL PARALLEL_INIT_I32(HDF_SM3D_G1, TRIM("NumberOfConnectivityIds"), CRP_LIST, 1, START1, EXTENT1,&
-      DSET_ID_NCON, HDF_SM3D_PLIST_ID) ! NumberOfConnectivityIds
-   START1 = NOFFSETS_MAX
-   EXTENT1 = NOFFSETS_TOTAL
-   CALL PARALLEL_INIT_I32(HDF_SM3D_G1, TRIM("Offsets"), CRP_LIST, 1, START1, EXTENT1,&
-      DSET_ID_OFF, HDF_SM3D_PLIST_ID) ! Offsets
-   START2(1:2) = INT((/3, NPOINTS_MAX/),HSIZE_T)
-   EXTENT2(1:2) = INT((/3, NPOINTS_TOTAL/),HSIZE_T)
-   CALL PARALLEL_INIT_F32(HDF_SM3D_G1, TRIM("Points"), CRP_LIST, 2, START2,EXTENT2,&
-      DSET_ID_PTS, HDF_SM3D_PLIST_ID) ! Points
-   START1 = NCELLS_MAX
-   EXTENT1 = NCELLS_TOTAL
-   CALL PARALLEL_INIT_U8(HDF_SM3D_G1, TRIM("Types"), CRP_LIST, 1, START1, EXTENT1,&
-      DSET_ID_TYP, HDF_SM3D_PLIST_ID) ! Types
 
-   MESH_LOOP_HDF: DO NM=1,NMESHES
-      NCELLS = MESHES(NM)%NC
-      NPOINTS = MESHES(NM)%NP
-      IF (PROCESS(NM)/=MY_RANK) THEN
-         NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS
-         NCELLS_ACCUM = NCELLS_ACCUM + NCELLS
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS + 1
-         NCONN_ACCUM = NCONN_ACCUM + NCELLS*8
-         NPIECES_ACCUM = NPIECES_ACCUM+1
-         CYCLE MESH_LOOP_HDF
-      ENDIF
-      N_WRITTEN = N_WRITTEN+1
-      M => MESHES(NM)
-      CALL BUILD_VTK_GAS_PHASE_GEOMETRY2(NM, NCELLS, NPOINTS, VERTICES, CONNECT, OFFSETS, VTKC_TYPE)
-      
-      ! Write connectivity data to file
-      START1 = NCELLS_ACCUM*8
-      EXTENT1 = NCELLS*8
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, HDF_SM3D_PLIST_ID, START1, EXTENT1, CONNECT)
-      
-      ! Write number of cells data to file
-      START1 = NM-1
-      EXTENT1 = 1
-      IDATA_OUT1 = NCELLS
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, HDF_SM3D_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      ! Write number of points data to file
-      IDATA_OUT1 = NPOINTS
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, HDF_SM3D_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      ! Write NumberOfConnectivityIds data to file
-      IDATA_OUT1 = NCELLS*8
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, HDF_SM3D_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      ! Write offsets data to file
-      START1 = NOFFSETS_ACCUM
-      EXTENT1 = NCELLS+1
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, HDF_SM3D_PLIST_ID, START1, EXTENT1, OFFSETS)
-      
-      ! Write point data to file
-      START2(1:2) = INT((/0, NPOINTS_ACCUM/),HSIZE_T)
-      EXTENT2(1:2) = INT((/3, NPOINTS/),HSIZE_T)
-      CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, HDF_SM3D_PLIST_ID, START2, EXTENT2, VERTICES)
-      
-      ! Write types data to file
-      START1 = NCELLS_ACCUM
-      EXTENT1 = NCELLS
-      CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, HDF_SM3D_PLIST_ID, START1, EXTENT1, VTKC_TYPE)
-      
-      DEALLOCATE(VERTICES)
-      DEALLOCATE(OFFSETS)
-      DEALLOCATE(CONNECT)
-      DEALLOCATE(VTKC_TYPE)
-      NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS
-      NCELLS_ACCUM = NCELLS_ACCUM + NCELLS
-      NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS + 1
-      NCONN_ACCUM = NCONN_ACCUM + NCELLS*8
-      NPIECES_ACCUM = NPIECES_ACCUM+1
-   ENDDO MESH_LOOP_HDF
-   
-   
-   ! Write fake data in processes that have less meshes than max process
-   DO NM=1,MAXVAL(MESHES_PER_PROCESS)
-      IF (N_WRITTEN < MAXVAL(MESHES_PER_PROCESS)) THEN
-         NCELLS = 0
-         NPOINTS = 0
-         ALLOCATE(CONNECT(NCELLS))
-         ALLOCATE(OFFSETS(NCELLS))
-         ALLOCATE(VERTICES(3,NCELLS))
-         ALLOCATE(VTKC_TYPE(NCELLS))
-         ! Write connectivity data to file
-         START1 = NCELLS_ACCUM*8
-         EXTENT1 = NCELLS*8
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, HDF_SM3D_PLIST_ID, START1, EXTENT1, CONNECT)
-         
-         ! Write number of cells data to file
-         START1 = 0
-         EXTENT1 = 0
-         IDATA_OUT1 = 0
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, HDF_SM3D_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-         
-         ! Write number of points data to file
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, HDF_SM3D_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-         
-         ! Write NumberOfConnectivityIds data to file
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, HDF_SM3D_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-         
-         ! Write offsets data to file
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, HDF_SM3D_PLIST_ID, START1, EXTENT1, OFFSETS)
-         
-         ! Write point data to file
-         START2(1:2) = INT((/0, 0/),HSIZE_T)
-         EXTENT2(1:2) = INT((/3, NPOINTS/),HSIZE_T)
-         RDATA_OUT3 = 0._FB
-         CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, HDF_SM3D_PLIST_ID, START2, EXTENT2, RDATA_OUT3)
-         
-         ! Write types data to file
-         CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, HDF_SM3D_PLIST_ID, START1, EXTENT1, VTKC_TYPE)
-         
-         DEALLOCATE(VERTICES)
-         DEALLOCATE(OFFSETS)
-         DEALLOCATE(CONNECT)
-         DEALLOCATE(VTKC_TYPE)
-         N_WRITTEN = N_WRITTEN + 1
-      ENDIF
-   ENDDO
-   
-   ! Close HDF5 datasets
-   CALL VTK_DSET_RELEASE(DSET_ID_CON, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NCELLS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NPTS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NCON, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_OFF, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_PTS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_TYP, ERROR)
-   
+CHARACTER(FN_LENGTH) :: FILENAME
+INTEGER, DIMENSION(3,NMESHES) :: COUNTS
+TYPE(VTK_PART_TYPE), DIMENSION(LOWER_MESH_INDEX:UPPER_MESH_INDEX) :: PARTS
+INTEGER :: NM
+
+WRITE(FILENAME,'(A,A)') TRIM(VTK_DIR)//TRIM(CHID),'_SM3D.vtkhdf'
+CALL CREATE_OPEN_VTKHDF_SERIES(FILENAME,HDF_SM3D_FILE_ID,HDF_SM3D_PLIST_ID,&
+   HDF_SM3D_G1,HDF_SM3D_G2,HDF_SM3D_G3,HDF_SM3D_G4,HDF_SM3D_G5,HDF_SM3D_G6,HDF_SM3D_G7)
+
+DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+   ASSOCIATE (P=>PARTS(NM))
+      CALL BUILD_VTK_GAS_PHASE_GEOMETRY2(NM,P%NC,P%NP,P%VERTICES,P%CONNECT,P%OFFSETS,P%TYPES)
+      P%NK = 8*P%NC
+   END ASSOCIATE
+ENDDO
+
+CALL WRITE_MESH_PARTS(HDF_SM3D_G1,HDF_SM3D_CRP_LIST,HDF_SM3D_PLIST_ID,PARTS,COUNTS)
+ALLOCATE(HDF_SM3D_NPOINTS(NMESHES))
+HDF_SM3D_NPOINTS = COUNTS(1,:)
+
 END SUBROUTINE INITIALIZE_VTKHDF_SMOKE3D
-
-!> \brief Flush every open VTKHDF file to disk
-!>
-!> With MPI-IO, HDF5 defers the superblock, group and object-header writes.  A run that is
-!> killed without closing its files therefore leaves them with no readable header at all --
-!> the raw data blocks are present but nothing can open the file.  Flushing pushes the
-!> metadata out so that the file on disk stays loadable while the run continues.
 
 !> \brief Make the VTKHDF files written at this output time readable on disk
 !>
@@ -1725,11 +1093,11 @@ END SUBROUTINE INITIALIZE_VTKHDF_SMOKE3D
 !> \param WROTE_BNDF The boundary file was written since the last flush
 !> \param WROTE_PART Particle files were written since the last flush
 !>
-!> Each output has its own clock, and this routine runs on every time step, so on most
-!> time steps there is nothing new in any of these files: storage flushed 211 times for
-!> 11 output times, couch 617 times for 51.  A flush of an unchanged file is not free --
-!> it still costs a metadata cache walk and an MPI_File_sync per file -- so only flush
-!> what was written.
+!> With MPI-IO, HDF5 defers the superblock, group and object-header writes, so a run that
+!> is killed without closing its files leaves them with no readable header.  Flushing pushes
+!> the metadata out so that the files on disk stay loadable while the run continues.  Each
+!> output has its own clock, so only the files written at this time step are flushed: a
+!> flush of an unchanged file still costs a metadata cache walk and an MPI_File_sync.
 
 SUBROUTINE FLUSH_VTKHDF(WROTE_SLCF,WROTE_SM3D,WROTE_BNDF,WROTE_PART)
 
@@ -1754,15 +1122,12 @@ END SUBROUTINE FLUSH_VTKHDF
 
 !> \brief Close the boundary VTKHDF file
 
-
-
 SUBROUTINE CLOSE_VTKHDF_BNDF()
    CALL CLOSE_VTKHDF_SERIES(HDF_BNDF_FILE_ID,&
       HDF_BNDF_G1,HDF_BNDF_G2,HDF_BNDF_G3,HDF_BNDF_G4,HDF_BNDF_G5,HDF_BNDF_G6,HDF_BNDF_G7)
 END SUBROUTINE CLOSE_VTKHDF_BNDF
 
 !> \brief Close the Smoke3D VTKHDF file
-
 
 SUBROUTINE CLOSE_VTKHDF_SMOKE3D()
    IF (N_SMOKE3D > 0) THEN
@@ -1772,7 +1137,6 @@ SUBROUTINE CLOSE_VTKHDF_SMOKE3D()
 END SUBROUTINE CLOSE_VTKHDF_SMOKE3D
 
 !> \brief Close the slice VTKHDF files
-
 
 SUBROUTINE CLOSE_VTKHDF_SLICE()
 INTEGER :: IQ
@@ -1795,7 +1159,6 @@ END SUBROUTINE CLOSE_VTKHDF_SLICE
 
 !> \brief Reopen the boundary VTKHDF file, when the files are not held open
 
-
 SUBROUTINE OPEN_VTKHDF_BNDF()
    CHARACTER(FN_LENGTH) :: FILENAME
    WRITE(FILENAME,'(A,A,A)') "",TRIM(VTK_DIR)//TRIM(CHID),'_BNDF.vtkhdf'
@@ -1806,7 +1169,6 @@ END SUBROUTINE OPEN_VTKHDF_BNDF
 
 !> \brief Reopen the Smoke3D VTKHDF file, when the files are not held open
 
-
 SUBROUTINE OPEN_VTKHDF_SMOKE3D()
    CHARACTER(FN_LENGTH) :: FILENAME
    WRITE(FILENAME,'(A,A,A)') "",TRIM(VTK_DIR)//TRIM(CHID),'_SM3D.vtkhdf'
@@ -1815,7 +1177,6 @@ SUBROUTINE OPEN_VTKHDF_SMOKE3D()
 END SUBROUTINE OPEN_VTKHDF_SMOKE3D
 
 !> \brief Reopen the slice VTKHDF files, when the files are not held open
-
 
 SUBROUTINE OPEN_VTKHDF_SLICE()
 CHARACTER(FN_LENGTH) :: FILENAME,SLCFNAME
@@ -1840,1654 +1201,158 @@ ALLOCATE(HDF_SLCF_G7(MESHES(1)%N_UNIQUE_SLCF))
    ENDDO UNIQUE_LOOPF
 END SUBROUTINE OPEN_VTKHDF_SLICE
 
-!> \brief Create one slice plane's VTKHDF file and write the grid it will refer to
-
+!> \brief Index of the first slice of mesh NM that lies on a given unique slice plane
 !>
+!> \param NM Mesh number
+!> \param SLCFNAME Name of the unique slice plane
+!>
+!> Returns 0 if no slice of the mesh lies on the plane.
 
-!> \param FILENAME Name of the file to create
+INTEGER FUNCTION FIRST_SLICE_ON_PLANE(NM,SLCFNAME)
+INTEGER, INTENT(IN) :: NM
+CHARACTER(*), INTENT(IN) :: SLCFNAME
+INTEGER :: N
+FIRST_SLICE_ON_PLANE = 0
+DO N=1,MESHES(NM)%N_SLCF
+   IF (TRIM(MESHES(NM)%SLICE(N)%SLCF_NAME)/=TRIM(SLCFNAME)) CYCLE
+   FIRST_SLICE_ON_PLANE = N
+   RETURN
+ENDDO
+END FUNCTION FIRST_SLICE_ON_PLANE
 
-!> \param SLCFNAME Name of the slice plane, shared by every quantity on it
 
+!> \brief Create the VTKHDF file of one unique slice plane and write its grid, one part per mesh
+!>
+!> \param FILENAME File name
+!> \param SLCFNAME Name of the unique slice plane
 !> \param II Index of the unique slice plane
-
-!> \param NTSL Terrain slice counter, used to index K_AGL_SLICE
-
 !>
+!> A mesh the plane misses has an empty part, so that every file has one part per mesh.
+!> Terrain slices are numbered in the order they appear in the mesh's slice list.
 
-!> Slices that lie on the same plane share a file, one quantity per point data
+SUBROUTINE INITIALIZE_VTKHDF_SLICE(FILENAME,SLCFNAME,II)
 
-!> array, so the grid is written once no matter how many quantities there are.
+CHARACTER(*), INTENT(IN) :: FILENAME,SLCFNAME
+INTEGER, INTENT(IN) :: II
+INTEGER, DIMENSION(3,NMESHES) :: COUNTS
+TYPE(VTK_PART_TYPE), DIMENSION(LOWER_MESH_INDEX:UPPER_MESH_INDEX) :: PARTS
+INTEGER :: NM,N,NN,NTSL
+TYPE(SLICE_TYPE), POINTER :: SLP
 
+CALL CREATE_OPEN_VTKHDF_SERIES(FILENAME,HDF_SLCF_FILE_ID(II),HDF_SLCF_PLIST_ID(II),&
+   HDF_SLCF_G1(II),HDF_SLCF_G2(II),HDF_SLCF_G3(II),HDF_SLCF_G4(II),&
+   HDF_SLCF_G5(II),HDF_SLCF_G6(II),HDF_SLCF_G7(II))
 
-SUBROUTINE INITIALIZE_VTKHDF_SLICE(FILENAME,SLCFNAME,II,NTSL)
-   CHARACTER(*), INTENT(IN) :: FILENAME,SLCFNAME
-   INTEGER, INTENT(IN) :: II, NTSL
-   INTEGER(HID_T) :: DSET_ID_NCELLS, DSET_ID_NCON, DSET_ID_NPTS    ! Dataset identifiers
-   INTEGER :: NPOINTS, NCELLS, IQ, NQT
-   INTEGER :: NM, ERROR, NX, NY, NZ, NCONNECTIONS
-   TYPE(SLICE_TYPE), POINTER :: SL
-   INTEGER, DIMENSION(1:N_MPI_PROCESSES) :: MESHES_PER_PROCESS
-   INTEGER :: N_WRITTEN
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1(1), EXTENT1(1)
-   INTEGER(IB32), DIMENSION(1) :: IDATA_OUT_32(1)
-   LOGICAL :: SL3D
-   INTEGER(IB32), DIMENSION(1:NMESHES) :: NCELLS_ALL, NPOINTS_ALL
-   INTEGER :: NCONNECTIONS_ALL
-   INTEGER :: NINFO(2)
-   TYPE (MPI_STATUS) :: MPISTATUS
-   INTEGER :: IPROC, IERR
-   
-   DO NM=1,N_MPI_PROCESSES
-      MESHES_PER_PROCESS(NM) = 0
+MESH_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+   IF (MESHES(NM)%EMPTY_UNIQUE_SLICE(II)) CYCLE MESH_LOOP
+   N = FIRST_SLICE_ON_PLANE(NM,SLCFNAME)
+   IF (N==0) CYCLE MESH_LOOP
+   CALL POINT_TO_MESH(NM)
+   NTSL = 0
+   DO NN=1,N
+      IF (SLICE(NN)%TERRAIN_SLICE) NTSL = NTSL + 1
    ENDDO
-   DO NM=1,NMESHES
-      MESHES_PER_PROCESS(PROCESS(NM)+1) = MESHES_PER_PROCESS(PROCESS(NM)+1) + 1
-   ENDDO
-   
-   ! Initialize HDF5 datafiles
-   CALL CREATE_OPEN_VTKHDF_SERIES(FILENAME,HDF_SLCF_FILE_ID(II),HDF_SLCF_PLIST_ID(II),&
-      HDF_SLCF_G1(II),HDF_SLCF_G2(II),HDF_SLCF_G3(II),HDF_SLCF_G4(II),&
-      HDF_SLCF_G5(II),HDF_SLCF_G6(II),HDF_SLCF_G7(II))
-   
-   ! Initialize file
-   START1 = NMESHES
-   EXTENT1 = NMESHES
-   CALL PARALLEL_INIT_I32(HDF_SLCF_G1(II), TRIM("NumberOfCells"), HDF_SLCF_CRP_LIST(II), 1,&
-      START1, EXTENT1, DSET_ID_NCELLS, HDF_SLCF_PLIST_ID(II)) ! NumberOfCells
-   CALL PARALLEL_INIT_I32(HDF_SLCF_G1(II), TRIM("NumberOfPoints"), HDF_SLCF_CRP_LIST(II), 1,&
-      START1, EXTENT1, DSET_ID_NPTS, HDF_SLCF_PLIST_ID(II)) ! NumberOfPoints
-   CALL PARALLEL_INIT_I32(HDF_SLCF_G1(II), TRIM("NumberOfConnectivityIds"), HDF_SLCF_CRP_LIST(II), 1,&
-      START1, EXTENT1, DSET_ID_NCON, HDF_SLCF_PLIST_ID(II)) ! NumberOfConnectivityIds
-   
-   NQT = MESHES(1)%N_UNIQUE_SLCF
-   ! Fill metadata
-   N_WRITTEN=0
-   MESH_LOOP: DO NM=1,NMESHES
-      CALL POINT_TO_MESH(NM)
-      IF (PROCESS(NM)/=MY_RANK) CYCLE MESH_LOOP
-      NCELLS = 0
-      NPOINTS = 0
-      IF (MESHES(NM)%EMPTY_UNIQUE_SLICE(II)) THEN
-         NCELLS = 0
-         NPOINTS = 0
-         NCONNECTIONS = 0
-      ELSE
-         QUANTITY_LOOP: DO IQ=1,MESHES(1)%N_SLCF_VTK
-            SL => SLICE(IQ)
-            IF (TRIM(SL%SLCF_NAME).NE.TRIM(SLCFNAME)) CYCLE QUANTITY_LOOP
-            NX = SL%I2 + 1 - SL%I1
-            NY = SL%J2 + 1 - SL%J1
-            NZ = SL%K2 + 1 - SL%K1
-            IF (SL%I2-SL%I1==0 .OR. SL%J2-SL%J1==0 .OR. SL%K2-SL%K1==0) THEN
-               NCONNECTIONS=4 ! 2-D slice
-            ELSEIF (MESHES(1)%UNIQUE_SLCF_AGL(II)>0) THEN
-               NCONNECTIONS=4 ! 2-D slice
-               NZ=1
-            ELSE
-               NCONNECTIONS=8 ! 3-D slice
-            ENDIF
-            NPOINTS = NX*NY*NZ
-            NCELLS = MAX((NX-1),1)*MAX((NY-1),1)*MAX((NZ-1),1)
-            EXIT
-         ENDDO QUANTITY_LOOP
-      ENDIF
+   SLP => SLICE(N)
+   ASSOCIATE (P=>PARTS(NM))
+      CALL BUILD_VTK_SLICE_GEOMETRY2(NM,SLP,NTSL,P%NC,P%NP,P%VERTICES,P%CONNECT,P%OFFSETS,P%TYPES)
+      P%NK = P%OFFSETS(P%NC+1)
+   END ASSOCIATE
+ENDDO MESH_LOOP
 
-      ! Write number of cells data to file
-      START1 = NM-1
-      EXTENT1 = 1
-      IDATA_OUT_32 = NCELLS
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, HDF_SLCF_PLIST_ID(II), START1, EXTENT1, IDATA_OUT_32)
-      HDF_SLCF_G1_NCELLS(II,NM) = INT(NCELLS,IB32)
-      
-      ! Write number of points data to file
-      START1 = NM-1
-      EXTENT1 = 1
-      IDATA_OUT_32 = NPOINTS
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, HDF_SLCF_PLIST_ID(II), START1, EXTENT1, IDATA_OUT_32)
-      HDF_SLCF_G1_NPOINTS(II,NM) = INT(NPOINTS,IB32)
-      
-      ! Write NumberOfConnectivityIds data to file
-      START1 = NM-1
-      EXTENT1 = 1
-      IDATA_OUT_32 = NCELLS*NCONNECTIONS
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, HDF_SLCF_PLIST_ID(II), START1, EXTENT1, IDATA_OUT_32)
-      
-      N_WRITTEN = N_WRITTEN + 1
-   ENDDO MESH_LOOP
-   
-   ! Write fake data in processes that have less meshes than max process
-   DO NM=1,MAXVAL(MESHES_PER_PROCESS)
-      IF (N_WRITTEN < MAXVAL(MESHES_PER_PROCESS)) THEN
-         NCELLS = 0
-         NPOINTS = 0
-         START1 = NM-1
-         EXTENT1 = 0
-         IDATA_OUT_32 = NCELLS
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, HDF_SLCF_PLIST_ID(II), START1, EXTENT1, IDATA_OUT_32)
-      
-         ! Write number of points data to file
-         START1 = NM-1
-         EXTENT1 = 0
-         IDATA_OUT_32 = NPOINTS
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, HDF_SLCF_PLIST_ID(II), START1, EXTENT1, IDATA_OUT_32)
-      
-         ! Write NumberOfConnectivityIds data to file
-         START1 = NM-1
-         EXTENT1 = 0
-         IDATA_OUT_32 = NCELLS*NCONNECTIONS
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, HDF_SLCF_PLIST_ID(II), START1, EXTENT1, IDATA_OUT_32)
-         N_WRITTEN = N_WRITTEN + 1
-      ENDIF
-   ENDDO
-   
-   ! Write geometry data to file
-   N_WRITTEN = 0
-   MESH_LOOP2: DO NM=1,NMESHES
-      CALL POINT_TO_MESH(NM)
-      IF (PROCESS(NM)/=MY_RANK) CYCLE MESH_LOOP2
-      SL3D = MESHES(1)%UNIQUE_SLICE_IS_SL3D(II)
-      CALL WRITE_VTKHDF_SLICE_CELL_FILE_NOOPEN(SLCFNAME,SL3D,NM,NCELLS_ALL,NPOINTS_ALL,NCONNECTIONS_ALL,NTSL,&
-         HDF_SLCF_PLIST_ID(II),HDF_SLCF_CRP_LIST(II),HDF_SLCF_G1(II))
-      N_WRITTEN = N_WRITTEN + 1
-   ENDDO MESH_LOOP2
-   
-   ! Write fake data in processes that have less meshes than max process
-   DO NM=1,MAXVAL(MESHES_PER_PROCESS)
-      IF (N_WRITTEN < MAXVAL(MESHES_PER_PROCESS)) THEN
-         CALL WRITE_VTKHDF_SLICE_CELL_FILE_NOOPEN(SLCFNAME,SL3D,NM,NCELLS_ALL,NPOINTS_ALL,NCONNECTIONS_ALL,NTSL,&
-            HDF_SLCF_PLIST_ID(II),HDF_SLCF_CRP_LIST(II),HDF_SLCF_G1(II))
-         N_WRITTEN = N_WRITTEN + 1
-      ENDIF
-   ENDDO
-   
-   ! Close VTKHDF interface
-   CALL VTK_DSET_RELEASE(DSET_ID_NCELLS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NPTS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NCON, ERROR)
-   !CALL H5PCLOSE_F(HDF_SLCF_PLIST_ID(ii), ERROR)
-   
-   ! Exchange HDF_SLCF_G1_NCELLS(II,1:NMESHES)
-   EXCHANGE_SLCF_NCELLS: DO NM=1,NMESHES
-      IF (PROCESS(NM)/=MY_RANK) THEN
-         CALL MPI_RECV(NINFO,2,MPI_INTEGER,PROCESS(NM),PROCESS(NM),MPI_COMM_WORLD,MPISTATUS,IERR)
-         HDF_SLCF_G1_NCELLS(II,NM) = INT(NINFO(1),IB32)
-         HDF_SLCF_G1_NPOINTS(II,NM) = INT(NINFO(2),IB32)
-         CYCLE EXCHANGE_SLCF_NCELLS
-      ELSE
-         NINFO = INT((/HDF_SLCF_G1_NCELLS(II,NM),HDF_SLCF_G1_NPOINTS(II,NM)/))
-         DO IPROC=0,N_MPI_PROCESSES-1
-            IF (MY_RANK/=IPROC) THEN
-               CALL MPI_SEND(NINFO,2,MPI_INTEGER,IPROC,MY_RANK,MPI_COMM_WORLD,IERR)
-            ENDIF
-         ENDDO
-      ENDIF
-   ENDDO EXCHANGE_SLCF_NCELLS
-   
+CALL WRITE_MESH_PARTS(HDF_SLCF_G1(II),HDF_SLCF_CRP_LIST(II),HDF_SLCF_PLIST_ID(II),PARTS,COUNTS)
+HDF_SLCF_G1_NPOINTS(II,:) = INT(COUNTS(1,:),IB32)
+HDF_SLCF_G1_NCELLS(II,:)  = INT(COUNTS(2,:),IB32)
+
 END SUBROUTINE INITIALIZE_VTKHDF_SLICE
 
 
 !> \brief Write the obstruction and terrain geometry to a single time VTKHDF file
-
-
 !>
-
-
 !> The geometry is written once, before the time loop, and is what ParaView draws
-
-
-!> as the solid part of the scene.
-
-
+!> as the solid part of the scene.  Each mesh has two parts: the drawn faces of its
+!> obstructions, then the triangles of the complex geometry it cuts.  Every cell carries
+!> the colour of its surface.
 
 SUBROUTINE WRITE_VTKHDF_GEOM_FILE()
-   USE MPI_F08
-   USE COMP_FUNCTIONS, ONLY: CURRENT_TIME
-   INTEGER(HID_T) :: FILE_ID, PLIST_ID, CRP_LIST       ! Identifiers
-   INTEGER(HID_T) :: GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4 ! Group identifier
-   INTEGER(HID_T) :: DSET_ID_NCELLS, DSET_ID_NCON, DSET_ID_NPTS, DSET_ID    ! Dataset identifiers
-   INTEGER(HID_T) :: DSET_ID_CON, DSET_ID_OFF, DSET_ID_PTS, DSET_ID_TYP
-   INTEGER :: IP, II, LAST_OFFSET_VALUE
-   INTEGER :: NFACES, NFACES_CUTCELLS, NVERTS, NVERTS_CUTCELLS
-   INTEGER :: NM, NMNM, NM1, NM2, ERROR, PA_NCELLS, PA_NPOINTS
-   CHARACTER(200) :: FILENAME
-   INTEGER, DIMENSION(1:N_MPI_PROCESSES) :: MESHES_PER_PROCESS
-   INTEGER :: N_WRITTEN, I, IERR, IPROC
-   TYPE (MPI_STATUS) :: MPISTATUS
-   TYPE(PATCH_TYPE), POINTER :: PA
-   TYPE(PATCH_TYPE), TARGET :: OB_PATCH
-   INTEGER :: IOR, NOB
-   INTEGER, ALLOCATABLE, DIMENSION(:) :: LOCATIONS,FACES,SURFIND,GEOMIND
-   REAL(FB), ALLOCATABLE, DIMENSION(:) :: VERTS
-   REAL(FB), ALLOCATABLE, DIMENSION(:) :: X_PTS, Y_PTS, Z_PTS
-   INTEGER :: NCELLS_ACCUM, NCELLS_MAX, NCELLS_TOTAL, NCELLS_START
-   INTEGER :: NCONN_ACCUM, NCONN_MAX, NCONN_TOTAL, NCONN_START
-   INTEGER :: NOFFSETS_ACCUM, NOFFSETS_MAX, NOFFSETS_TOTAL, NOFFSETS_START
-   INTEGER :: NPOINTS_ACCUM, NPOINTS_MAX, NPOINTS_TOTAL, NPOINTS_START
-   INTEGER(IB32), DIMENSION(1:2*NMESHES) :: NCELLS, NPOINTS
-   INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: CONNECT, OFFSETS, ALL_CONNECT, ALL_OFFSETS
-   INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: VTKC_TYPE, ALL_VTKC_TYPE
-   REAL(FB), ALLOCATABLE, DIMENSION(:,:) :: VERTICES, ALL_VERTICES, COLORS, ALL_COLORS
-   TYPE(MESH_TYPE), POINTER :: M !=>NULL()
-   TYPE(OBSTRUCTION_TYPE), POINTER :: OB !=>NULL()
-   REAL(FB) :: COLOR(3)
-   INTEGER :: NINFO(6)
-   INTEGER(HSIZE_T), DIMENSION(1) :: CDIM1(1), DDIM1(1), CDIM2(2), DDIM2(2)
-   INTEGER(IB32), DIMENSION(1) :: DATA_OUT(1)
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1(1), EXTENT1(1), START2(2), EXTENT2(2)
-   REAL(FB), DIMENSION(1) :: DATA_OUT2(2)
-   INTEGER(IB8), DIMENSION(1) :: DATA_OUT_U8(1)
-   REAL(EB) :: TNOW
-   TNOW = CURRENT_TIME()
 
-   ALLOCATE(NCELLS_VTK(1:2*NMESHES))
-   ALLOCATE(NPOINTS_VTK(1:2*NMESHES))
-   ALLOCATE(NCONNECTIONS_VTK(1:2*NMESHES))
+USE COMP_FUNCTIONS, ONLY: CURRENT_TIME
+INTEGER(HID_T) :: FILE_ID,PLIST_ID,CRP_LIST,G1,G2,G3,G4
+CHARACTER(200) :: FILENAME
+INTEGER, DIMENSION(3,2*NMESHES) :: COUNTS
+TYPE(VTK_PART_TYPE), DIMENSION(2*LOWER_MESH_INDEX-1:2*UPPER_MESH_INDEX) :: PARTS
+INTEGER :: NM
+REAL(EB) :: TNOW
 
-   DO NM=1,N_MPI_PROCESSES
-      MESHES_PER_PROCESS(NM) = 0
-   ENDDO
-   DO NM=1,NMESHES
-      MESHES_PER_PROCESS(PROCESS(NM)+1) = MESHES_PER_PROCESS(PROCESS(NM)+1) + 1
-      NM1 = 2*NM-1
-      NM2 = 2*NM
-      NCELLS_VTK(NM1) = 0
-      NCELLS_VTK(NM2) = 0
-      NPOINTS_VTK(NM1) = 0
-      NPOINTS_VTK(NM2) = 0
-      NCONNECTIONS_VTK(NM1) = 0
-      NCONNECTIONS_VTK(NM2) = 0
-   ENDDO
-   
-   ! Initialize file
-   WRITE(FILENAME,'(A,A,A)') "",TRIM(CHID),'_GEOM.vtkhdf'
-   CALL CREATE_OPEN_VTKHDF(FILENAME, FILE_ID, PLIST_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
+TNOW = CURRENT_TIME()
 
-   DDIM1 = 2*NMESHES
-   CDIM1 = 2*NMESHES
-   ! 2*NMESHES arrays. odds include OBST patches, evens include GEOM patches
-   CALL PARALLEL_INIT_I32(GROUP_ID1, TRIM("NumberOfCells"), CRP_LIST, 1,&
-      DDIM1, CDIM1, DSET_ID_NCELLS, PLIST_ID) ! NumberOfCells
-   CALL PARALLEL_INIT_I32(GROUP_ID1, TRIM("NumberOfPoints"), CRP_LIST, 1,&
-      DDIM1, CDIM1, DSET_ID_NPTS, PLIST_ID) ! NumberOfPoints
-   CALL PARALLEL_INIT_I32(GROUP_ID1, TRIM("NumberOfConnectivityIds"), CRP_LIST, 1,&
-      DDIM1, CDIM1, DSET_ID_NCON, PLIST_ID) ! NumberOfConnectivityIds
-      
-   ! Fill metadata
-   N_WRITTEN=0
-   MESH_LOOP: DO NM=1,NMESHES
-      CALL POINT_TO_MESH(NM)
-      M => MESHES(NM)
-      NM1 = 2*NM-1
-      NM2 = 2*NM
-      IF (PROCESS(NM)/=MY_RANK) THEN
-         CYCLE MESH_LOOP
-      ENDIF
-      NCELLS_ACCUM = 0
-      NPOINTS_ACCUM = 0
-      NCONN_ACCUM = 0
-      ! Count OBST face info
-      OBST_LOOP1: DO NOB=1,M%N_OBST
-         OB => M%OBSTRUCTION(NOB)
-         FACE_LOOP1: DO IOR=-3,3
-            IF (IOR==0) CYCLE FACE_LOOP1
-            IF (.NOT.VTK_OBST_FACE_DRAWN(OB,IOR)) CYCLE FACE_LOOP1
-            CALL SET_VTK_OBST_FACE_PATCH(OB,IOR,OB_PATCH)
-            PA => OB_PATCH
-            ! Initialize piece
-            CALL BUILD_VTK_SOLID_PHASE_GEOMETRY(NM, PA, NCELLS(NM1), NPOINTS(NM1),&
-               X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
-            NCONN_ACCUM = NCONN_ACCUM + NCELLS(NM1)*4
-            NCELLS_ACCUM = NCELLS_ACCUM + NCELLS(NM1)
-            NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS(NM1)
-            CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
-         ENDDO FACE_LOOP1
-      ENDDO OBST_LOOP1
-      
-      NCELLS_VTK(NM1) = NCELLS_ACCUM
-      NPOINTS_VTK(NM1) = NPOINTS_ACCUM
-      NCONNECTIONS_VTK(NM1) = NCONN_ACCUM
-      DDIM1 = NM1-1
-      CDIM1 = 1
-      ! Write number of cells data to file
-      DATA_OUT = NCELLS_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-      
-      ! Write number of points data to file
-      DATA_OUT = NPOINTS_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-      
-      ! Write NumberOfConnectivityIds data to file
-      DATA_OUT = NCONN_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-      
-      ! Count GEOM patch info
-      NCELLS_ACCUM = 0
-      NPOINTS_ACCUM = 0
-      NCONN_ACCUM = 0
-      IF (MESHES(NM)%N_INTERNAL_CFACE_CELLS>0) THEN
-         CALL GET_GEOMSIZES('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS)
-         IF (NVERTS>0 .AND. NFACES>0) THEN
-            ALLOCATE(VERTS(3*NVERTS))
-            ALLOCATE(FACES(3*NFACES))
-            ALLOCATE(LOCATIONS(NFACES))
-            ALLOCATE(SURFIND(NFACES))
-            ALLOCATE(GEOMIND(NFACES))
-            CALL GET_GEOMINFO('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS,&
-                              VERTS,FACES,LOCATIONS,SURFIND=SURFIND,GEOMIND=GEOMIND)
-            CALL BUILD_VTK_GEOM_GEOMETRY(VERTS, FACES, NCELLS(NM2), NPOINTS(NM2), X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
-            DEALLOCATE(VERTS)
-            DEALLOCATE(FACES)
-            DEALLOCATE(LOCATIONS)
-            DEALLOCATE(SURFIND)
-            DEALLOCATE(GEOMIND)
-            
-            CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
-            
-            NCONN_ACCUM = NCONN_ACCUM + NCELLS(NM2)*3
-            NCELLS_ACCUM = NCELLS_ACCUM + NCELLS(NM2)
-            NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS(NM2)
-         ENDIF
-      ENDIF
-      
-      NCELLS_VTK(NM2) = NCELLS_ACCUM
-      NPOINTS_VTK(NM2) = NPOINTS_ACCUM
-      NCONNECTIONS_VTK(NM2) = NCONN_ACCUM
-      DDIM1 = NM2-1
-      CDIM1 = 1
-      ! Write number of cells data to file
-      DATA_OUT = (/NCELLS_ACCUM/)
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-      
-      ! Write number of points data to file
-      DATA_OUT = (/NPOINTS_ACCUM/)
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-      
-      ! Write NumberOfConnectivityIds data to file
-      DATA_OUT = (/NCONN_ACCUM/)
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-      
-      N_WRITTEN = N_WRITTEN + 1
-   ENDDO MESH_LOOP
+WRITE(FILENAME,'(A,A,A)') "",TRIM(CHID),'_GEOM.vtkhdf'
+CALL CREATE_OPEN_VTKHDF(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4)
 
-   ! Write fake data in processes that have less meshes than max process
-   DO NM=1,MAXVAL(MESHES_PER_PROCESS)
-      IF (N_WRITTEN < MAXVAL(MESHES_PER_PROCESS)) THEN
-         DDIM1 = NM1-1
-         CDIM1 = 0
-         DATA_OUT = 0
-         DO I=1,2 ! Loop through 2x to write empty twice per mesh
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-         
-            ! Write number of points data to file
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-         
-            ! Write NumberOfConnectivityIds data to file
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, PLIST_ID, DDIM1, CDIM1, DATA_OUT)
-         ENDDO
-         N_WRITTEN = N_WRITTEN + 1
-      ENDIF
-   ENDDO
+DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+   CALL BUILD_OBST_PART(NM,.TRUE.,PARTS(2*NM-1))
+   CALL BUILD_CFACE_PART(NM,.TRUE.,PARTS(2*NM))
+ENDDO
+CALL WRITE_MESH_PARTS(G1,CRP_LIST,PLIST_ID,PARTS,COUNTS,G_CELL=G2)
 
-   ! Close VTKHDF interface
-   !CALL MPI_BARRIER(MPI_COMM_WORLD, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NCELLS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NPTS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NCON, ERROR)
-   
-   CALL CLOSE_VTKHDF(FILE_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
+CALL CLOSE_VTKHDF(FILE_ID,G1,G2,G3,G4)
+T_USED(7) = T_USED(7) + CURRENT_TIME() - TNOW
 
-   ! Exchange boundary NCELLS, NPOINTS, and NCONNECTIONS
-   MESH_LOOP2: DO NM=1,NMESHES
-      NM1 = 2*NM-1
-      NM2 = 2*NM
-      IF (PROCESS(NM)/=MY_RANK) THEN
-         CALL MPI_RECV(NINFO,6,MPI_INTEGER,PROCESS(NM),PROCESS(NM),MPI_COMM_WORLD,MPISTATUS,IERR)
-         NCELLS_VTK(NM1) = INT(NINFO(1),IB32)
-         NPOINTS_VTK(NM1) = INT(NINFO(2),IB32)
-         NCONNECTIONS_VTK(NM1) = INT(NINFO(3),IB32)
-         NCELLS_VTK(NM2) = INT(NINFO(4),IB32)
-         NPOINTS_VTK(NM2) = INT(NINFO(5),IB32)
-         NCONNECTIONS_VTK(NM2) = INT(NINFO(6),IB32)
-         CYCLE MESH_LOOP2
-      ELSE
-         NINFO = INT((/NCELLS_VTK(NM1),NPOINTS_VTK(NM1),NCONNECTIONS_VTK(NM1),&
-                      NCELLS_VTK(NM2),NPOINTS_VTK(NM2),NCONNECTIONS_VTK(NM2)/))
-         DO IPROC=0,N_MPI_PROCESSES-1
-            IF (MY_RANK/=IPROC) THEN
-               CALL MPI_SEND(NINFO,6,MPI_INTEGER,IPROC,MY_RANK,MPI_COMM_WORLD,IERR)
-            ENDIF
-         ENDDO
-      ENDIF
-   ENDDO MESH_LOOP2
-   
-   ! Reopen VTKHDF INTERFACE
-   CALL OPEN_VTKHDF(FILENAME, FILE_ID, PLIST_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
-   
-   NPOINTS_TOTAL=0
-   NCELLS_TOTAL=0
-   NCELLS_ACCUM=0
-   NPOINTS_ACCUM=0
-   NOFFSETS_TOTAL=0
-   NOFFSETS_ACCUM = 0
-   NCONN_TOTAL = 0
-   NCONN_ACCUM = 0
-   NCELLS_MAX = 1
-   NPOINTS_MAX = 1
-   NCONN_MAX = 1
-   NOFFSETS_MAX = 1
-   NPOINTS_START = 0
-   
-   MESH_LOOP_HDF_COUNT: DO NMNM=1,2*NMESHES
-      NPOINTS_TOTAL = NPOINTS_TOTAL + NPOINTS_VTK(NMNM)
-      NCELLS_TOTAL = NCELLS_TOTAL + NCELLS_VTK(NMNM)
-      NOFFSETS_TOTAL = NOFFSETS_TOTAL + NCELLS_VTK(NMNM) + 1
-      NCONN_TOTAL = NCONN_TOTAL + NCONNECTIONS_VTK(NMNM)
-      NCELLS_MAX = MAX(NCELLS_MAX,NCELLS_VTK(NMNM))
-      NPOINTS_MAX = MAX(NPOINTS_MAX,NPOINTS_VTK(NMNM))
-      NOFFSETS_MAX = MAX(NOFFSETS_MAX,NCELLS_VTK(NMNM) + 1)
-      NCONN_MAX = MAX(NCONN_MAX,NCONNECTIONS_VTK(NMNM))
-   ENDDO MESH_LOOP_HDF_COUNT
-   
-   DDIM1 = NCONN_MAX
-   CDIM1 = NCONN_TOTAL
-   CALL PARALLEL_INIT_I32(GROUP_ID1, TRIM("Connectivity"), CRP_LIST, 1, DDIM1,CDIM1, DSET_ID_CON, PLIST_ID) ! Connectivity
-   DDIM1 = NOFFSETS_MAX
-   CDIM1 = NOFFSETS_TOTAL
-   CALL PARALLEL_INIT_I32(GROUP_ID1, TRIM("Offsets"), CRP_LIST, 1, DDIM1,CDIM1, DSET_ID_OFF, PLIST_ID) ! Offsets
-   DDIM2(1:2) = (/3_HSIZE_T, INT(NPOINTS_MAX,HSIZE_T)/)
-   CDIM2(1:2) = (/3_HSIZE_T, INT(NPOINTS_TOTAL,HSIZE_T)/)
-   CALL PARALLEL_INIT_F32(GROUP_ID1, TRIM("Points"), CRP_LIST, 2, DDIM2,CDIM2, DSET_ID_PTS, PLIST_ID) ! Points
-   DDIM1 = NCELLS_MAX
-   CDIM1 = NCELLS_TOTAL
-   CALL PARALLEL_INIT_U8(GROUP_ID1, TRIM("Types"), CRP_LIST, 1, DDIM1,CDIM1, DSET_ID_TYP, PLIST_ID) ! Types
-   
-   CALL POINT_TO_MESH(1)
-   DDIM2(1:2) = (/3_HSIZE_T, INT(NCELLS_MAX,HSIZE_T)/)
-   CDIM2(1:2) = (/3_HSIZE_T, INT(NCELLS_TOTAL,HSIZE_T)/)
-   CALL PARALLEL_INIT_F32(GROUP_ID2, "Color", CRP_LIST, 2, DDIM2,CDIM2, DSET_ID, PLIST_ID) ! Data
-   
-   ! Fill metadata
-   N_WRITTEN=0
-   MESH_LOOP_HDF: DO NM=1,NMESHES
-      NM1 = 2*NM-1
-      NM2 = 2*NM
-      NPOINTS_START = NPOINTS_ACCUM
-      NCELLS_START = NCELLS_ACCUM
-      NCONN_START = NCONN_ACCUM
-      NOFFSETS_START = NOFFSETS_ACCUM
-      LAST_OFFSET_VALUE = 0
-      IF (PROCESS(NM)/=MY_RANK) THEN
-         NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS_VTK(NM1) + NPOINTS_VTK(NM2)
-         NCELLS_ACCUM = NCELLS_ACCUM + NCELLS_VTK(NM1) + NCELLS_VTK(NM2)
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS_VTK(NM1)+1
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS_VTK(NM2)+1
-         NCONN_ACCUM = NCONN_ACCUM + NCONNECTIONS_VTK(NM1) + NCONNECTIONS_VTK(NM2)
-         CYCLE MESH_LOOP_HDF
-      ENDIF
-      CALL POINT_TO_MESH(NM)
-      ! Build OBST boundary geometry
-      IF (NCELLS_VTK(NM1)>0) THEN
-         ALLOCATE(ALL_VERTICES(3,NPOINTS_VTK(NM1)))
-         ALLOCATE(ALL_CONNECT(NCONNECTIONS_VTK(NM1)))
-         ALLOCATE(ALL_OFFSETS(NCELLS_VTK(NM1)+1))
-         ALLOCATE(ALL_VTKC_TYPE(NCELLS_VTK(NM1)))
-         ALLOCATE(ALL_COLORS(3,NCELLS_VTK(NM1)))
-         ALL_OFFSETS(NOFFSETS_ACCUM-NOFFSETS_START+1) = 0
-         M => MESHES(NM)
-         OBST_LOOP2: DO NOB=1,M%N_OBST
-            OB => M%OBSTRUCTION(NOB)
-            FACE_LOOP2: DO IOR=-3,3
-               IF (IOR==0) CYCLE FACE_LOOP2
-               IF (.NOT.VTK_OBST_FACE_DRAWN(OB,IOR)) CYCLE FACE_LOOP2
-               CALL SET_VTK_OBST_FACE_PATCH(OB,IOR,OB_PATCH)
-               PA => OB_PATCH
-               IF (OB%RGB(1)==-1) THEN
-                  COLOR = REAL(SURFACE(OB%SURF_INDEX(IOR))%RGB,FB)/255._FB
-               ELSE
-                  COLOR = REAL(OB%RGB,FB)/255._FB
-               ENDIF
-
-               ! Initialize piece
-               CALL BUILD_VTK_SOLID_PHASE_GEOMETRY(NM, PA, PA_NCELLS, PA_NPOINTS,&
-                  X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
-               ALLOCATE(VERTICES(3,PA_NPOINTS))
-               DO II=1,PA_NPOINTS
-                  VERTICES(1:3,II) = (/X_PTS(II),Y_PTS(II),Z_PTS(II)/)
-               ENDDO
-               ALLOCATE(COLORS(3,PA_NCELLS))
-               DO II=1,PA_NCELLS
-                  COLORS(1:3,II) = COLOR
-               ENDDO
-               ALL_VERTICES(:,NPOINTS_ACCUM-NPOINTS_START+1:NPOINTS_ACCUM-NPOINTS_START+PA_NPOINTS) = VERTICES
-               ALL_CONNECT(NCONN_ACCUM-NCONN_START+1:NCONN_ACCUM-NCONN_START+PA_NCELLS*4) = CONNECT + NPOINTS_ACCUM-NPOINTS_START
-               OFFSETS = OFFSETS + LAST_OFFSET_VALUE
-               LAST_OFFSET_VALUE = OFFSETS(SIZE(OFFSETS))
-               ALL_OFFSETS(NOFFSETS_ACCUM-NOFFSETS_START+2:NOFFSETS_ACCUM-NOFFSETS_START+PA_NCELLS+1) = OFFSETS
-               ALL_VTKC_TYPE(NCELLS_ACCUM-NCELLS_START+1:NCELLS_ACCUM-NCELLS_START+PA_NCELLS) = VTKC_TYPE
-               ALL_COLORS(:,NCELLS_ACCUM-NCELLS_START+1:NCELLS_ACCUM-NCELLS_START+PA_NCELLS) = COLORS
-               NCONN_ACCUM = NCONN_ACCUM + PA_NCELLS*4
-               NCELLS_ACCUM = NCELLS_ACCUM + PA_NCELLS
-               NPOINTS_ACCUM = NPOINTS_ACCUM + PA_NPOINTS
-               NOFFSETS_ACCUM = NOFFSETS_ACCUM + PA_NCELLS
-               CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
-               DEALLOCATE(VERTICES)
-               DEALLOCATE(COLORS)
-            ENDDO FACE_LOOP2
-         ENDDO OBST_LOOP2
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + 1
-         
-         ! Write connectivity data to file
-         START1 = INT(NCONN_START,HSIZE_T)
-         EXTENT1 = INT(NCONNECTIONS_VTK(NM1),HSIZE_T)
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, PLIST_ID, START1, EXTENT1, ALL_CONNECT)
-            
-         ! Write offsets data to file
-         START1 = INT(NOFFSETS_START,HSIZE_T)
-         EXTENT1 = INT(NCELLS_VTK(NM1)+1,HSIZE_T)
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, PLIST_ID, START1, EXTENT1, ALL_OFFSETS)
-         
-         ! Write point data to file
-         START2(1:2) = INT((/0,NPOINTS_START/),HSIZE_T)
-         EXTENT2(1:2) = INT((/3, NPOINTS_VTK(NM1)/),HSIZE_T)
-         CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, PLIST_ID, START2, EXTENT2, ALL_VERTICES)
-         
-         ! Write types data to file
-         START1 = INT(NCELLS_START,HSIZE_T)
-         EXTENT1 = INT(NCELLS_VTK(NM1),HSIZE_T)
-         CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, PLIST_ID, START1, EXTENT1, ALL_VTKC_TYPE)
-         
-         ! Write color data to file
-         START2(1:2) = INT((/0,NCELLS_START/),HSIZE_T)
-         EXTENT2(1:2) = INT((/3, NCELLS_VTK(NM1)/),HSIZE_T)
-         CALL PARALLEL_WRITE_F32(2, DSET_ID, PLIST_ID, START2, EXTENT2, ALL_COLORS)
-         
-         DEALLOCATE(ALL_VERTICES)
-         DEALLOCATE(ALL_CONNECT)
-         DEALLOCATE(ALL_OFFSETS)
-         DEALLOCATE(ALL_VTKC_TYPE)
-         DEALLOCATE(ALL_COLORS)
-         N_WRITTEN = N_WRITTEN + 1
-      ELSE
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + 1
-      ENDIF
-      ! Build GEOM patch geometry
-      IF ((MESHES(NM)%N_INTERNAL_CFACE_CELLS>0).AND.(.TRUE.)) THEN
-         NPOINTS_START = NPOINTS_ACCUM
-         NCELLS_START = NCELLS_ACCUM
-         NCONN_START = NCONN_ACCUM
-         NOFFSETS_START = NOFFSETS_ACCUM
-         CALL GET_GEOMSIZES('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS)
-         IF (NVERTS>0 .AND. NFACES>0) THEN
-            ALLOCATE(ALL_OFFSETS(NCELLS_VTK(NM2)+1))
-            ALLOCATE(VERTS(3*NVERTS))
-            ALLOCATE(FACES(3*NFACES))
-            ALLOCATE(LOCATIONS(NFACES))
-            ALLOCATE(SURFIND(NFACES))
-            ALLOCATE(GEOMIND(NFACES))
-            CALL GET_GEOMINFO('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS,&
-                              VERTS,FACES,LOCATIONS,SURFIND=SURFIND,GEOMIND=GEOMIND)
-            CALL BUILD_VTK_GEOM_GEOMETRY(VERTS, FACES, PA_NCELLS, PA_NPOINTS, X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
-            ALLOCATE(VERTICES(3,PA_NPOINTS))
-            DO II=1,PA_NPOINTS
-               VERTICES(1:3,II) = (/X_PTS(II),Y_PTS(II),Z_PTS(II)/)
-            ENDDO
-            ALLOCATE(COLORS(3,PA_NCELLS))
-            DO II=1,PA_NCELLS
-               COLOR = REAL(SURFACE(SURFIND(II))%RGB,FB)/255._FB
-               COLORS(1:3,II) = COLOR
-            ENDDO
-            
-            ALL_OFFSETS(1) = 0
-            ALL_OFFSETS(2:NCELLS_VTK(NM2)+1) = OFFSETS
-            NCONN_ACCUM = NCONN_ACCUM + PA_NCELLS*3
-            NCELLS_ACCUM = NCELLS_ACCUM + PA_NCELLS
-            NPOINTS_ACCUM = NPOINTS_ACCUM + PA_NPOINTS
-            NOFFSETS_ACCUM = NOFFSETS_ACCUM + PA_NCELLS + 1
-            
-            ! Write connectivity data to file
-            START1 = INT(NCONN_START,HSIZE_T)
-            EXTENT1 = INT(NCONNECTIONS_VTK(NM2),HSIZE_T)
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, PLIST_ID, START1, EXTENT1, CONNECT)
-               
-            ! Write offsets data to file
-            START1 = INT(NOFFSETS_START+1,HSIZE_T)
-            EXTENT1 = INT(NCELLS_VTK(NM2)+1,HSIZE_T)
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, PLIST_ID, START1, EXTENT1, ALL_OFFSETS)
-            
-            ! Write point data to file
-            START2(1:2) = INT((/0,NPOINTS_START/),HSIZE_T)
-            EXTENT2(1:2) = INT((/3, NPOINTS_VTK(NM2)/),HSIZE_T)
-            CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, PLIST_ID, START2, EXTENT2, VERTICES)
-            
-            ! Write types data to file
-            START1 = INT(NCELLS_START,HSIZE_T)
-            EXTENT1 = INT(NCELLS_VTK(NM2),HSIZE_T)
-            CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, PLIST_ID, START1, EXTENT1, VTKC_TYPE)
-            
-            ! Write color data to file
-            START2(1:2) = INT((/0,NCELLS_START/),HSIZE_T)
-            EXTENT2(1:2) = INT((/3, NCELLS_VTK(NM2)/),HSIZE_T)
-            CALL PARALLEL_WRITE_F32(2, DSET_ID, PLIST_ID, START2, EXTENT2, COLORS)
-            
-            DEALLOCATE(VERTS)
-            DEALLOCATE(FACES)
-            DEALLOCATE(LOCATIONS)
-            DEALLOCATE(SURFIND)
-            DEALLOCATE(GEOMIND)
-            DEALLOCATE(VERTICES)
-            DEALLOCATE(ALL_OFFSETS)
-            DEALLOCATE(COLORS)
-            CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
-            N_WRITTEN = N_WRITTEN + 1
-         ENDIF
-      ELSE
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + 1
-      ENDIF
-   ENDDO MESH_LOOP_HDF
-   
-   ! Write fake data in processes that have less meshes than max process
-   DO NM=1,MAXVAL(MESHES_PER_PROCESS)*2
-      IF (N_WRITTEN < MAXVAL(MESHES_PER_PROCESS)*2) THEN
-
-         ! Write connectivity data to file
-         START1 = 0
-         EXTENT1 = 0
-         DATA_OUT = 0
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, PLIST_ID, START1, EXTENT1, DATA_OUT)
-            
-         ! Write offsets data to file
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, PLIST_ID, START1, EXTENT1, DATA_OUT)
-         
-         ! Write point data to file
-         START2 = 0
-         EXTENT2 = 0
-         DATA_OUT2 = 0
-         CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, PLIST_ID, START2, EXTENT2, DATA_OUT2)
-         
-         ! Write types data to file
-         DATA_OUT_U8 = 0
-         CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, PLIST_ID, START1, EXTENT1, DATA_OUT_U8)
-         
-         ! Write color data to file
-         CALL PARALLEL_WRITE_F32(2, DSET_ID, PLIST_ID, START2, EXTENT2, DATA_OUT2)
-         
-         N_WRITTEN = N_WRITTEN + 1
-      ENDIF
-   ENDDO
-   
-   ! Close VTKHDF interface
-   CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_CON, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_OFF, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_PTS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_TYP, ERROR)
-   CALL CLOSE_VTKHDF(FILE_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
-   T_USED(7) = T_USED(7) + CURRENT_TIME() - TNOW
 END SUBROUTINE WRITE_VTKHDF_GEOM_FILE
 
 
-
 !> \brief Create the boundary VTKHDF file and write the patch geometry it will refer to
-
-
-
 !>
-
-
-
 !> \param FILENAME Name of the file to create
-
-
-
+!>
+!> Each mesh has two parts: the boundary patches of its obstructions, then the triangles of
+!> the complex geometry it cuts.  NCELLS_VTK, NPOINTS_VTK and NCONNECTIONS_VTK keep the sizes
+!> of every part for the writes of the boundary quantities, which get one extendible dataset
+!> each, of cell or point data.
 
 SUBROUTINE INITIALIZE_VTKHDF_BNDF(FILENAME)
-   CHARACTER(*), INTENT(IN) :: FILENAME
-   INTEGER(HID_T) :: DSET_ID_NCELLS, DSET_ID_NCON, DSET_ID_NPTS    ! Dataset identifiers
-   INTEGER(HID_T) :: DSET_ID, DSET_ID_CON, DSET_ID_OFF, DSET_ID_PTS, DSET_ID_TYP       ! Dataset identifiers
-   INTEGER :: PA_NPOINTS, PA_NCELLS, II, IP
-   INTEGER :: NPOINTS, NCELLS, NPOINTS_ACCUM, NCELLS_ACCUM, NCONNECTIONS_ACCUM
-   INTEGER :: NFACES, NFACES_CUTCELLS, NVERTS, NVERTS_CUTCELLS
-   INTEGER :: N, NM, NM1, NM2, NMNM, ERROR, NCONNECTIONS
-   INTEGER :: NCELLS_MAX, NCELLS_TOTAL, NCELLS_START
-   INTEGER :: NCONN_ACCUM, NCONN_MAX, NCONN_TOTAL, NCONN_START
-   INTEGER :: NOFFSETS_ACCUM, NOFFSETS_MAX, NOFFSETS_TOTAL, NOFFSETS_START
-   INTEGER :: NPOINTS_MAX, NPOINTS_TOTAL, NPOINTS_START
-   INTEGER, DIMENSION(1:N_MPI_PROCESSES) :: MESHES_PER_PROCESS
-   INTEGER :: N_WRITTEN, I, IPROC, IERR
-   TYPE(PATCH_TYPE), POINTER :: PA
-   INTEGER, ALLOCATABLE, DIMENSION(:) :: LOCATIONS,FACES,SURFIND,GEOMIND
-   REAL(FB), ALLOCATABLE, DIMENSION(:) :: VERTS
-   REAL(FB), ALLOCATABLE, DIMENSION(:) :: X_PTS, Y_PTS, Z_PTS
-   REAL(FB), ALLOCATABLE, DIMENSION(:,:) :: VERTICES, ALL_VERTICES
-   INTEGER(IB32) :: LAST_OFFSET_VALUE
-   INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: CONNECT, OFFSETS, ALL_CONNECT, ALL_OFFSETS
-   INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: VTKC_TYPE, ALL_VTKC_TYPE
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1(1), EXTENT1(1), START2(2), EXTENT2(2)
-   INTEGER(IB32), DIMENSION(1) :: IDATA_OUT1(1)
-   INTEGER(IB8), DIMENSION(1) :: DATA_OUT1_U8(1)
-   REAL(FB), DIMENSION(1) :: FDATA_OUT3(3)
-   INTEGER :: NINFO(6)
-   TYPE (MPI_STATUS) :: MPISTATUS
-   TYPE (BOUNDARY_FILE_TYPE), POINTER :: BF=>NULL()
-   INTEGER(HSIZE_T), DIMENSION(1) :: MDIM
 
-   DO NM=1,N_MPI_PROCESSES
-      MESHES_PER_PROCESS(NM) = 0
-   ENDDO
-   DO NM=1,NMESHES
-      MESHES_PER_PROCESS(PROCESS(NM)+1) = MESHES_PER_PROCESS(PROCESS(NM)+1) + 1
-   ENDDO
+CHARACTER(*), INTENT(IN) :: FILENAME
+INTEGER, DIMENSION(3,2*NMESHES) :: COUNTS
+TYPE(VTK_PART_TYPE), DIMENSION(2*LOWER_MESH_INDEX-1:2*UPPER_MESH_INDEX) :: PARTS
+INTEGER(HID_T) :: DSET_ID
+INTEGER(HSIZE_T), DIMENSION(1) :: CHUNK,EXTENT,MDIM
+INTEGER :: NM,N,ERROR
+TYPE(BOUNDARY_FILE_TYPE), POINTER :: BF
 
-   ! Initialize HDF5 datafiles
-   CALL CREATE_OPEN_VTKHDF_SERIES(FILENAME,HDF_BNDF_FILE_ID,HDF_BNDF_PLIST_ID,&
-      HDF_BNDF_G1,HDF_BNDF_G2,HDF_BNDF_G3,HDF_BNDF_G4,HDF_BNDF_G5,HDF_BNDF_G6,HDF_BNDF_G7)
-   
-   ! 2*NMESHES arrays. odds include OBST patches, evens include GEOM patches
-   START1 = 2*NMESHES
-   EXTENT1 = 2*NMESHES
-   CALL PARALLEL_INIT_I32(HDF_BNDF_G1, TRIM("NumberOfCells"), HDF_BNDF_CRP_LIST, 1,&
-      START1, EXTENT1, DSET_ID_NCELLS, HDF_BNDF_PLIST_ID) ! NumberOfCells
-   CALL PARALLEL_INIT_I32(HDF_BNDF_G1, TRIM("NumberOfPoints"), HDF_BNDF_CRP_LIST, 1,&
-      START1, EXTENT1, DSET_ID_NPTS, HDF_BNDF_PLIST_ID) ! NumberOfPoints
-   CALL PARALLEL_INIT_I32(HDF_BNDF_G1, TRIM("NumberOfConnectivityIds"), HDF_BNDF_CRP_LIST, 1,&
-      START1, EXTENT1, DSET_ID_NCON, HDF_BNDF_PLIST_ID) ! NumberOfConnectivityIds
-   
-   ! Fill metadata
-   N_WRITTEN=0
-   MESH_LOOP: DO NM=1,NMESHES
-      CALL POINT_TO_MESH(NM)
-      IF (PROCESS(NM)/=MY_RANK) CYCLE MESH_LOOP
-      NCELLS = 0
-      NPOINTS = 0
-      NCELLS_ACCUM = 0
-      NPOINTS_ACCUM = 0
-      NCONNECTIONS_ACCUM = 0
-      ! Count OBST patch info
-      IF (MESHES(NM)%N_PATCH>0) THEN
-         PATCH_LOOP1: DO IP=1,N_PATCH
-            PA => PATCH(IP)
-            IF (PA%OBST_INDEX<=0) CYCLE PATCH_LOOP1
-            ! Initialize piece
-            CALL BUILD_VTK_SOLID_PHASE_GEOMETRY(NM, PA, NCELLS, NPOINTS,&
-               X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
-            NCONNECTIONS_ACCUM = NCONNECTIONS_ACCUM + NCELLS*4
-            NCELLS_ACCUM = NCELLS_ACCUM + NCELLS
-            NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS
-            CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
-         ENDDO PATCH_LOOP1
-      ENDIF
-      
-      ! The boundary file holds only the faces that have patches, which can be fewer than the
-      ! obstruction faces counted for the geometry file, so its own counts replace those.
-      NCELLS_VTK(2*NM-1) = INT(NCELLS_ACCUM,IB32)
-      NPOINTS_VTK(2*NM-1) = INT(NPOINTS_ACCUM,IB32)
-      NCONNECTIONS_VTK(2*NM-1) = INT(NCONNECTIONS_ACCUM,IB32)
+CALL CREATE_OPEN_VTKHDF_SERIES(FILENAME,HDF_BNDF_FILE_ID,HDF_BNDF_PLIST_ID,&
+   HDF_BNDF_G1,HDF_BNDF_G2,HDF_BNDF_G3,HDF_BNDF_G4,HDF_BNDF_G5,HDF_BNDF_G6,HDF_BNDF_G7)
 
-      ! Write number of cells data to file
-      START1 = 2*(NM-1)
-      EXTENT1 = 1
-      IDATA_OUT1 = NCELLS_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      ! Write number of points data to file
-      START1 = 2*(NM-1)
-      EXTENT1 = 1
-      IDATA_OUT1 = NPOINTS_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      ! Write NumberOfConnectivityIds data to file
-      START1 = 2*(NM-1)
-      EXTENT1 = 1
-      IDATA_OUT1 = NCONNECTIONS_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      ! Count GEOM patch info
-      NCELLS = 0
-      NPOINTS = 0
-      NCELLS_ACCUM = 0
-      NPOINTS_ACCUM = 0
-      NCONNECTIONS_ACCUM = 0
-      IF (MESHES(NM)%N_INTERNAL_CFACE_CELLS>0) THEN
-         CALL GET_GEOMSIZES('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS)
-         IF (NVERTS>0 .AND. NFACES>0) THEN
-            ALLOCATE(VERTS(3*NVERTS))
-            ALLOCATE(FACES(3*NFACES))
-            ALLOCATE(LOCATIONS(NFACES))
-            ALLOCATE(SURFIND(NFACES))
-            ALLOCATE(GEOMIND(NFACES))
-            CALL GET_GEOMINFO('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS,&
-                              VERTS,FACES,LOCATIONS,SURFIND=SURFIND,GEOMIND=GEOMIND)
-            CALL BUILD_VTK_GEOM_GEOMETRY(VERTS, FACES, NCELLS, NPOINTS, X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
-            DEALLOCATE(VERTS)
-            DEALLOCATE(FACES)
-            DEALLOCATE(LOCATIONS)
-            DEALLOCATE(SURFIND)
-            DEALLOCATE(GEOMIND)
-            
-            CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
-            
-            NCONNECTIONS_ACCUM = NCONNECTIONS_ACCUM + NCELLS*3
-            NCELLS_ACCUM = NCELLS_ACCUM + NCELLS
-            NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS
-         ENDIF
-      ENDIF
-      NCELLS_VTK(2*NM) = INT(NCELLS_ACCUM,IB32)
-      NPOINTS_VTK(2*NM) = INT(NPOINTS_ACCUM,IB32)
-      NCONNECTIONS_VTK(2*NM) = INT(NCONNECTIONS_ACCUM,IB32)
-      
-      ! Write number of cells data to file
-      START1 = 2*(NM-1)+1
-      EXTENT1 = 1
-      IDATA_OUT1 = NCELLS_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      ! Write number of points data to file
-      START1 = 2*(NM-1)+1
-      EXTENT1 = 1
-      IDATA_OUT1 = NPOINTS_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      ! Write NumberOfConnectivityIds data to file
-      START1 = 2*(NM-1)+1
-      EXTENT1 = 1
-      IDATA_OUT1 = NCONNECTIONS_ACCUM
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-      N_WRITTEN = N_WRITTEN + 1
-   ENDDO MESH_LOOP
-   
-   ! Write fake data in processes that have less meshes than max process
-   DO NM=1,MAXVAL(MESHES_PER_PROCESS)
-      IF (N_WRITTEN < MAXVAL(MESHES_PER_PROCESS)) THEN
-         NCELLS = 0
-         NPOINTS = 0
-         NCONNECTIONS = 0
-         START1 = NM-1
-         EXTENT1 = 0
-         IDATA_OUT1 = 0
-         DO I=1,2 ! Loop through 2x to write empty twice per mesh
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_NCELLS, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-         
-            ! Write number of points data to file
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_NPTS, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-         
-            ! Write NumberOfConnectivityIds data to file
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_NCON, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-         ENDDO
-            
-         N_WRITTEN = N_WRITTEN + 1
-      ENDIF
-   ENDDO
-   
-   ! Close VTKHDF interface
-   CALL VTK_DSET_RELEASE(DSET_ID_NCELLS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NPTS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NCON, ERROR)
-   !CALL H5PCLOSE_F(PLIST_ID, ERROR)
-   
-   ! Exchange boundary NCELLS, NPOINTS, and NCONNECTIONS
-   MESH_LOOP2: DO NM=1,NMESHES
-      NM1 = 2*NM-1
-      NM2 = 2*NM
-      IF (PROCESS(NM)/=MY_RANK) THEN
-         CALL MPI_RECV(NINFO,6,MPI_INTEGER,PROCESS(NM),PROCESS(NM),MPI_COMM_WORLD,MPISTATUS,IERR)
-         NCELLS_VTK(NM1) = INT(NINFO(1),IB32)
-         NPOINTS_VTK(NM1) = INT(NINFO(2),IB32)
-         NCONNECTIONS_VTK(NM1) = INT(NINFO(3),IB32)
-         NCELLS_VTK(NM2) = INT(NINFO(4),IB32)
-         NPOINTS_VTK(NM2) = INT(NINFO(5),IB32)
-         NCONNECTIONS_VTK(NM2) = INT(NINFO(6),IB32)
-         CYCLE MESH_LOOP2
-      ELSE
-         NINFO = INT((/NCELLS_VTK(NM1),NPOINTS_VTK(NM1),NCONNECTIONS_VTK(NM1),&
-                      NCELLS_VTK(NM2),NPOINTS_VTK(NM2),NCONNECTIONS_VTK(NM2)/))
-         DO IPROC=0,N_MPI_PROCESSES-1
-            IF (MY_RANK/=IPROC) THEN
-               CALL MPI_SEND(NINFO,6,MPI_INTEGER,IPROC,MY_RANK,MPI_COMM_WORLD,IERR)
-            ENDIF
-         ENDDO
-      ENDIF
-   ENDDO MESH_LOOP2
+DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+   CALL BUILD_OBST_PART(NM,.FALSE.,PARTS(2*NM-1))
+   CALL BUILD_CFACE_PART(NM,.FALSE.,PARTS(2*NM))
+ENDDO
+CALL WRITE_MESH_PARTS(HDF_BNDF_G1,HDF_BNDF_CRP_LIST,HDF_BNDF_PLIST_ID,PARTS,COUNTS)
 
+IF (.NOT.ALLOCATED(NCELLS_VTK)) ALLOCATE(NCELLS_VTK(2*NMESHES),NPOINTS_VTK(2*NMESHES),NCONNECTIONS_VTK(2*NMESHES))
+NPOINTS_VTK      = INT(COUNTS(1,:),IB32)
+NCELLS_VTK       = INT(COUNTS(2,:),IB32)
+NCONNECTIONS_VTK = INT(COUNTS(3,:),IB32)
 
-   NPOINTS_TOTAL=0
-   NCELLS_TOTAL=0
-   NCELLS_ACCUM=0
-   NPOINTS_ACCUM=0
-   NOFFSETS_TOTAL=0
-   NOFFSETS_ACCUM = 0
-   NCONN_TOTAL = 0
-   NCONN_ACCUM = 0
-   NCELLS_MAX = 1
-   NPOINTS_MAX = 1
-   NCONN_MAX = 1
-   NOFFSETS_MAX = 1
-   NPOINTS_START = 0
-   
-   MESH_LOOP_HDF_COUNT: DO NMNM=1,2*NMESHES
-      NPOINTS_TOTAL = NPOINTS_TOTAL + NPOINTS_VTK(NMNM) !+ NVERTS*3
-      NCELLS_TOTAL = NCELLS_TOTAL + NCELLS_VTK(NMNM) !+ NFACES*3
-      NOFFSETS_TOTAL = NOFFSETS_TOTAL + NCELLS_VTK(NMNM) + 1
-      NCONN_TOTAL = NCONN_TOTAL + NCONNECTIONS_VTK(NMNM)
-      NCELLS_MAX = MAX(NCELLS_MAX,NCELLS_VTK(NMNM))
-      NPOINTS_MAX = MAX(NPOINTS_MAX,NPOINTS_VTK(NMNM))
-      NOFFSETS_MAX = MAX(NOFFSETS_MAX,NCELLS_VTK(NMNM) + 1)
-      NCONN_MAX = MAX(NCONN_MAX,NCONNECTIONS_VTK(NMNM))
-   ENDDO MESH_LOOP_HDF_COUNT
-   
-   CALL POINT_TO_MESH(1)
-   MDIM = (/H5S_UNLIMITED_F/)
-   DO N=1,N_BNDF
-      BF => BOUNDARY_FILE(N)
-      IF (BF%CELL_CENTERED) THEN
-         START1 = NCELLS_MAX
-         EXTENT1 = (/0_HSIZE_T/)
-         CALL PARALLEL_INIT_F32(HDF_BNDF_G2, BF%SMOKEVIEW_LABEL(1:30), HDF_BNDF_CRP_LIST, 1,&
-            START1,EXTENT1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM) ! Data
-      ELSE
-         START1 = NPOINTS_MAX
-         EXTENT1 = (/0_HSIZE_T/)
-         CALL PARALLEL_INIT_F32(HDF_BNDF_G4, BF%SMOKEVIEW_LABEL(1:30), HDF_BNDF_CRP_LIST, 1,&
-            START1,EXTENT1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM) ! Data
-      ENDIF
-      CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-   ENDDO
-   
-   START1 = NCONN_MAX
-   EXTENT1 = NCONN_TOTAL
-   CALL PARALLEL_INIT_I32(HDF_BNDF_G1, TRIM("Connectivity"), HDF_BNDF_CRP_LIST, 1,&
-      START1,EXTENT1, DSET_ID_CON, HDF_BNDF_PLIST_ID) ! Connectivity
-   START1 = NOFFSETS_MAX
-   EXTENT1 = NOFFSETS_TOTAL
-   CALL PARALLEL_INIT_I32(HDF_BNDF_G1, TRIM("Offsets"), HDF_BNDF_CRP_LIST, 1,&
-      START1,EXTENT1, DSET_ID_OFF, HDF_BNDF_PLIST_ID) ! Offsets
-   START2(1:2) = INT((/3, NPOINTS_MAX/),HSIZE_T)
-   EXTENT2(1:2) = INT((/3, NPOINTS_TOTAL/),HSIZE_T)
-   CALL PARALLEL_INIT_F32(HDF_BNDF_G1, TRIM("Points"), HDF_BNDF_CRP_LIST, 2,&
-      START2,EXTENT2, DSET_ID_PTS, HDF_BNDF_PLIST_ID) ! Points
-   START1 = NCELLS_MAX
-   EXTENT1 = NCELLS_TOTAL
-   CALL PARALLEL_INIT_U8(HDF_BNDF_G1, TRIM("Types"), HDF_BNDF_CRP_LIST, 1,&
-      START1,EXTENT1, DSET_ID_TYP, HDF_BNDF_PLIST_ID) ! Types
-   
-   ! Fill metadata
-   N_WRITTEN=0
-   MESH_LOOP_HDF: DO NM=1,NMESHES
-      NM1 = 2*NM-1
-      NM2 = 2*NM
-      NPOINTS_START = NPOINTS_ACCUM
-      NCELLS_START = NCELLS_ACCUM
-      NCONN_START = NCONN_ACCUM
-      NOFFSETS_START = NOFFSETS_ACCUM
-      LAST_OFFSET_VALUE = 0
-      IF (PROCESS(NM)/=MY_RANK) THEN
-         NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS_VTK(NM1) + NPOINTS_VTK(NM2)
-         NCELLS_ACCUM = NCELLS_ACCUM + NCELLS_VTK(NM1) + NCELLS_VTK(NM2)
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS_VTK(NM1)+1
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS_VTK(NM2)+1
-         NCONN_ACCUM = NCONN_ACCUM + NCONNECTIONS_VTK(NM1) + NCONNECTIONS_VTK(NM2)
-         CYCLE MESH_LOOP_HDF
-      ENDIF
-      CALL POINT_TO_MESH(NM)
-      
-      ! Build OBST boundary geometry
-      IF (MESHES(NM)%N_PATCH>0) THEN
-         ALLOCATE(ALL_VERTICES(3,NPOINTS_VTK(NM1)))
-         ALLOCATE(ALL_CONNECT(NCONNECTIONS_VTK(NM1)))
-         ALLOCATE(ALL_OFFSETS(NCELLS_VTK(NM1)+1))
-         ALLOCATE(ALL_VTKC_TYPE(NCELLS_VTK(NM1)))
-         ALL_OFFSETS(NOFFSETS_ACCUM-NOFFSETS_START+1) = 0
-         PATCH_LOOP2: DO IP=1,N_PATCH
-            PA => PATCH(IP)
-            IF (PA%OBST_INDEX<=0) CYCLE PATCH_LOOP2
-            ! Initialize piece
-            CALL BUILD_VTK_SOLID_PHASE_GEOMETRY(NM, PA, PA_NCELLS, PA_NPOINTS,&
-               X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
-            ALLOCATE(VERTICES(3,PA_NPOINTS))
-            DO II=1,PA_NPOINTS
-               VERTICES(1:3,II) = (/X_PTS(II),Y_PTS(II),Z_PTS(II)/)
-            ENDDO
-            ALL_VERTICES(:,NPOINTS_ACCUM-NPOINTS_START+1:NPOINTS_ACCUM-NPOINTS_START+PA_NPOINTS) = VERTICES
-            ALL_CONNECT(NCONN_ACCUM-NCONN_START+1:NCONN_ACCUM-NCONN_START+PA_NCELLS*4) = CONNECT + NPOINTS_ACCUM-NPOINTS_START
-            OFFSETS = OFFSETS + LAST_OFFSET_VALUE
-            LAST_OFFSET_VALUE = OFFSETS(SIZE(OFFSETS))
-            ALL_OFFSETS(NOFFSETS_ACCUM-NOFFSETS_START+2:NOFFSETS_ACCUM-NOFFSETS_START+PA_NCELLS+1) = OFFSETS
-            ALL_VTKC_TYPE(NCELLS_ACCUM-NCELLS_START+1:NCELLS_ACCUM-NCELLS_START+PA_NCELLS) = VTKC_TYPE
-            NCONN_ACCUM = NCONN_ACCUM + PA_NCELLS*4
-            NCELLS_ACCUM = NCELLS_ACCUM + PA_NCELLS
-            NPOINTS_ACCUM = NPOINTS_ACCUM + PA_NPOINTS
-            NOFFSETS_ACCUM = NOFFSETS_ACCUM + PA_NCELLS
-            CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
-            DEALLOCATE(VERTICES)
-         ENDDO PATCH_LOOP2
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + 1
-         
-         ! Write connectivity data to file
-         START1 = NCONN_START
-         EXTENT1 = NCONNECTIONS_VTK(NM1)
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, HDF_BNDF_PLIST_ID, START1, EXTENT1, ALL_CONNECT)
-            
-         ! Write offsets data to file
-         START1 = NOFFSETS_START
-         EXTENT1 = NCELLS_VTK(NM1)+1
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, HDF_BNDF_PLIST_ID, START1, EXTENT1, ALL_OFFSETS)
-         
-         ! Write point data to file
-         START2(1:2) = INT((/0, NPOINTS_START/),HSIZE_T)
-         EXTENT2(1:2) = INT((/3, NPOINTS_VTK(NM1)/),HSIZE_T)
-         CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, HDF_BNDF_PLIST_ID, START2, EXTENT2, ALL_VERTICES)
-         
-         ! Write types data to file
-         START1 = NCELLS_START
-         EXTENT1 = NCELLS_VTK(NM1)
-         CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, HDF_BNDF_PLIST_ID, START1, EXTENT1, ALL_VTKC_TYPE)
-         
-         DEALLOCATE(ALL_VERTICES)
-         DEALLOCATE(ALL_CONNECT)
-         DEALLOCATE(ALL_OFFSETS)
-         DEALLOCATE(ALL_VTKC_TYPE)
-         N_WRITTEN = N_WRITTEN + 1
-      ELSE
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + 1
-      ENDIF
-         
-      ! Build GEOM patch geometry
-      IF ((MESHES(NM)%N_INTERNAL_CFACE_CELLS>0).AND.(.TRUE.)) THEN
-         NPOINTS_START = NPOINTS_ACCUM
-         NCELLS_START = NCELLS_ACCUM
-         NCONN_START = NCONN_ACCUM
-         NOFFSETS_START = NOFFSETS_ACCUM
-         CALL GET_GEOMSIZES('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS)
-         IF (NVERTS>0 .AND. NFACES>0) THEN
-            ALLOCATE(ALL_OFFSETS(NCELLS_VTK(NM2)+1))
-            ALLOCATE(VERTS(3*NVERTS))
-            ALLOCATE(FACES(3*NFACES))
-            ALLOCATE(LOCATIONS(NFACES))
-            ALLOCATE(SURFIND(NFACES))
-            ALLOCATE(GEOMIND(NFACES))
-            CALL GET_GEOMINFO('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS,&
-                              VERTS,FACES,LOCATIONS,SURFIND=SURFIND,GEOMIND=GEOMIND)
-            CALL BUILD_VTK_GEOM_GEOMETRY(VERTS, FACES, PA_NCELLS, PA_NPOINTS, X_PTS, Y_PTS, Z_PTS, CONNECT, OFFSETS, VTKC_TYPE)
-            ALLOCATE(VERTICES(3,PA_NPOINTS))
-            DO II=1,PA_NPOINTS
-               VERTICES(1:3,II) = (/X_PTS(II),Y_PTS(II),Z_PTS(II)/)
-            ENDDO
-            ALL_OFFSETS(1) = 0
-            ALL_OFFSETS(2:NCELLS_VTK(NM2)+1) = OFFSETS
-            NCONN_ACCUM = NCONN_ACCUM + PA_NCELLS*3
-            NCELLS_ACCUM = NCELLS_ACCUM + PA_NCELLS
-            NPOINTS_ACCUM = NPOINTS_ACCUM + PA_NPOINTS
-            NOFFSETS_ACCUM = NOFFSETS_ACCUM + PA_NCELLS + 1
-            
-            ! Write connectivity data to file
-            START1 = NCONN_START
-            EXTENT1 = NCONNECTIONS_VTK(NM2)
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, HDF_BNDF_PLIST_ID, START1, EXTENT1, CONNECT)
-               
-            ! Write offsets data to file
-            START1 = NOFFSETS_START+1
-            EXTENT1 = NCELLS_VTK(NM2)+1
-            CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, HDF_BNDF_PLIST_ID, START1, EXTENT1, ALL_OFFSETS)
-            
-            ! Write point data to file
-            START2(1:2) = INT((/0, NPOINTS_START/),HSIZE_T)
-            EXTENT2(1:2) = INT((/3, NPOINTS_VTK(NM2)/),HSIZE_T)
-            CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, HDF_BNDF_PLIST_ID, START2, EXTENT2, VERTICES)
-            
-            ! Write types data to file
-            START1 = NCELLS_START
-            EXTENT1 = NCELLS_VTK(NM2)
-            CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, HDF_BNDF_PLIST_ID, START1, EXTENT1, VTKC_TYPE)
-            
-            DEALLOCATE(VERTS)
-            DEALLOCATE(FACES)
-            DEALLOCATE(LOCATIONS)
-            DEALLOCATE(SURFIND)
-            DEALLOCATE(GEOMIND)
-            DEALLOCATE(VERTICES)
-            DEALLOCATE(ALL_OFFSETS)
-            CALL DEALLOCATE_VTK_GAS_PHASE_GEOMETRY(X_PTS,Y_PTS,Z_PTS,OFFSETS,VTKC_TYPE,CONNECT)
-            N_WRITTEN = N_WRITTEN + 1
-         ENDIF
-      ELSE
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + 1
-      ENDIF
-   ENDDO MESH_LOOP_HDF
-   
-   ! Write fake data in processes that have less meshes than max process
-   DO NM=1,MAXVAL(MESHES_PER_PROCESS)*2
-      IF (N_WRITTEN < MAXVAL(MESHES_PER_PROCESS)*2) THEN
-   
-         ! Write connectivity data to file
-         START1 = 0
-         EXTENT1 = 0
-         IDATA_OUT1 = 0
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-         
-         ! Write offsets data to file
-         CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, HDF_BNDF_PLIST_ID, START1, EXTENT1, IDATA_OUT1)
-      
-         ! Write point data to file
-         START2(1:2) = INT((/0, 0/),HSIZE_T)
-         EXTENT2(1:2) = INT((/3, 0/),HSIZE_T)
-         FDATA_OUT3 = 0
-         CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, HDF_BNDF_PLIST_ID, START2, EXTENT2, FDATA_OUT3)
-         
-         ! Write types data to file
-         DATA_OUT1_U8 = 0
-         CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, HDF_BNDF_PLIST_ID, START1, EXTENT1, DATA_OUT1_U8)
-         N_WRITTEN = N_WRITTEN + 1
-      ENDIF
-   ENDDO
-      
-   ! Close VTKHDF interface
-   CALL VTK_DSET_RELEASE(DSET_ID_CON, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_OFF, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_PTS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_TYP, ERROR)
+EXTENT = 0_HSIZE_T
+MDIM = H5S_UNLIMITED_F
+DO N=1,N_BNDF
+   BF => BOUNDARY_FILE(N)
+   IF (BF%CELL_CENTERED) THEN
+      CHUNK = VTK_STEP_CHUNK(NCELLS_VTK)
+      CALL PARALLEL_INIT(H5T_IEEE_F32LE,HDF_BNDF_G2,BF%SMOKEVIEW_LABEL(1:30),HDF_BNDF_CRP_LIST,1,CHUNK,EXTENT,DSET_ID,&
+                         HDF_BNDF_PLIST_ID,MDIM)
+   ELSE
+      CHUNK = VTK_STEP_CHUNK(NPOINTS_VTK)
+      CALL PARALLEL_INIT(H5T_IEEE_F32LE,HDF_BNDF_G4,BF%SMOKEVIEW_LABEL(1:30),HDF_BNDF_CRP_LIST,1,CHUNK,EXTENT,DSET_ID,&
+                         HDF_BNDF_PLIST_ID,MDIM)
+   ENDIF
+   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
+ENDDO
 
 END SUBROUTINE INITIALIZE_VTKHDF_BNDF
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \brief Write every locally owned mesh's slice data in a single collective operation
-!>
-!> \param DATASET  Name of the point-data dataset
-!> \param GROUP_ID4 Group holding the point data
-!> \param NPOINTS  Number of points contributed by each mesh, global mesh order
-!> \param BASE_OFFSET Offset of this time step within the (appended) dataset
-!> \param N_LOCAL  Number of locally owned meshes that contributed data
-!> \param WRITE_NM Global mesh indices of those meshes, in increasing order
-!> \param DATA     Their data, concatenated in the same order
-!>
-!> Every rank calls this exactly once per dataset per time step, so the number of
-!> collective HDF5 operations is independent of the number of meshes.
-
-SUBROUTINE WRITE_VTKHDF_SLICE_DATA_MULTI(DATASET,GROUP_ID4,CRP_LIST,PLIST_ID,NPOINTS,BASE_OFFSET,&
-                                         N_LOCAL,WRITE_NM,DATA)
-   CHARACTER(*), INTENT(IN) :: DATASET
-   INTEGER(HID_T), INTENT(IN) :: GROUP_ID4
-   INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST, PLIST_ID
-   INTEGER(IB32), DIMENSION(1:NMESHES), INTENT(IN) :: NPOINTS
-   INTEGER(HSIZE_T), INTENT(IN) :: BASE_OFFSET
-   INTEGER, INTENT(IN) :: N_LOCAL
-   INTEGER, DIMENSION(:), INTENT(IN) :: WRITE_NM
-   REAL(FB), DIMENSION(*), INTENT(IN) :: DATA
-   INTEGER(HID_T) :: DSET_ID, MEMSPACE, DATASPACE
-   INTEGER(HSIZE_T) :: OFFSET_ACCUM(NMESHES), NPOINTS_MAX, NPOINTS_TOTAL, NLOC
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1, EXTENT1
-   INTEGER :: NM, I, ERROR
-
-   ! Offset of each mesh's block within one time step, and the sizing used at creation
-
-   NPOINTS_TOTAL = 0_HSIZE_T
-   NPOINTS_MAX = 0_HSIZE_T
-   DO NM=1,NMESHES
-      OFFSET_ACCUM(NM) = NPOINTS_TOTAL
-      NPOINTS_TOTAL = NPOINTS_TOTAL + INT(NPOINTS(NM),HSIZE_T)
-      NPOINTS_MAX = MAX(NPOINTS_MAX,INT(NPOINTS(NM),HSIZE_T))
-   ENDDO
-
-   START1 = NPOINTS_MAX
-   EXTENT1 = NPOINTS_TOTAL
-   CALL PARALLEL_INIT_F32(GROUP_ID4, DATASET, CRP_LIST, 1, START1, EXTENT1, DSET_ID, PLIST_ID)
-
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SSELECT_NONE_F(DATASPACE, ERROR)
-
-   NLOC = 0_HSIZE_T
-   DO I=1,N_LOCAL
-      NM = WRITE_NM(I)
-      START1  = OFFSET_ACCUM(NM) + BASE_OFFSET
-      EXTENT1 = INT(NPOINTS(NM),HSIZE_T)
-      IF (EXTENT1(1)==0_HSIZE_T) CYCLE
-      CALL H5SSELECT_HYPERSLAB_F(DATASPACE, H5S_SELECT_OR_F, START1, EXTENT1, ERROR)
-      NLOC = NLOC + EXTENT1(1)
-   ENDDO
-
-   EXTENT1 = NLOC
-   CALL H5SCREATE_SIMPLE_F(1, EXTENT1, MEMSPACE, ERROR)
-   IF (NLOC==0_HSIZE_T) CALL H5SSELECT_NONE_F(MEMSPACE, ERROR)
-   CALL H5DWRITE_F(DSET_ID, H5T_IEEE_F32LE, DATA, EXTENT1, ERROR, &
-                   MEM_SPACE_ID = MEMSPACE, FILE_SPACE_ID = DATASPACE, XFER_PRP = PLIST_ID)
-
-   CALL H5SCLOSE_F(MEMSPACE, ERROR)
-   CALL H5SCLOSE_F(DATASPACE, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-
-END SUBROUTINE WRITE_VTKHDF_SLICE_DATA_MULTI
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \brief Write one mesh's contribution to a slice plane's grid
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!>
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param SLCFNAME Name of the slice plane
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param SL3D True if the slice spans three dimensions
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param NM Mesh number
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param NCELLS Number of cells each mesh contributes
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param NPOINTS Number of points each mesh contributes
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param NCONNECTIONS Number of connectivity entries each mesh contributes
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param NTSL Terrain slice counter, used to index K_AGL_SLICE
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param PLIST_ID Data transfer property list for this file
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param CRP_LIST Dataset creation property list for this file
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-!> \param GROUP_ID1 VTKHDF group of this file
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-SUBROUTINE WRITE_VTKHDF_SLICE_CELL_FILE_NOOPEN(SLCFNAME,SL3D,NM,NCELLS,NPOINTS,NCONNECTIONS,NTSL,&
-   PLIST_ID,CRP_LIST,GROUP_ID1)
-   CHARACTER(*), INTENT(IN) :: SLCFNAME
-   INTEGER, INTENT(IN) :: NM, NTSL
-   LOGICAL, INTENT(IN) :: SL3D
-   INTEGER(HID_T), INTENT(IN) :: GROUP_ID1  ! Identifiers
-   INTEGER(HID_T), INTENT(INOUT) :: PLIST_ID  ! Identifiers
-   INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST       ! Identifiers
-   INTEGER(HID_T) :: DSET_ID_CON, DSET_ID_NCELLS    ! Dataset identifiers
-   INTEGER(HID_T) :: DSET_ID_NPTS, DSET_ID_OFF, DSET_ID_PTS, DSET_ID_TYP       ! Dataset identifiers
-   INTEGER :: NPOINTS_TOTAL, NCELLS_TOTAL, NOFFSETS_TOTAL
-   INTEGER :: NCONN_TOTAL, NPIECES
-   INTEGER :: NCONN_ACCUM, NPIECES_ACCUM
-   INTEGER :: NCONN_MAX, NOFFSETS_MAX, NCELLS_MAX, NPOINTS_MAX
-   INTEGER :: NMNM, ERROR, NC, NP, IQ, NQT
-   TYPE (MESH_TYPE), POINTER :: M
-   REAL(FB), ALLOCATABLE, DIMENSION(:,:) :: VERTICES
-   INTEGER(IB32), ALLOCATABLE, DIMENSION(:) :: CONNECT, OFFSETS
-   INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: VTKC_TYPE
-   INTEGER(IB32), DIMENSION(1:NMESHES), INTENT(OUT) :: NCELLS, NPOINTS
-   INTEGER(IB32) :: NCELLS_ACCUM, NPOINTS_ACCUM, NOFFSETS_ACCUM
-   TYPE(SLICE_TYPE), POINTER :: SL
-   INTEGER, INTENT(OUT) :: NCONNECTIONS
-   INTEGER(HSIZE_T), DIMENSION(1) :: START1(1), EXTENT1(1), START2(2), EXTENT2(2)
-   INTEGER(HSIZE_T), DIMENSION(1) :: START3(1), EXTENT3(1), START4(1), EXTENT4(4)
-   
-   ! Read number of cells
-   CALL H5DOPEN_F(GROUP_ID1, "NumberOfCells", DSET_ID_NCELLS, ERROR)
-   START1 = NMESHES
-   CALL H5DREAD_F(DSET_ID_NCELLS, H5T_STD_I32LE, NCELLS, START1, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NCELLS, ERROR)
-
-   ! Read number of points
-   CALL H5DOPEN_F(GROUP_ID1, "NumberOfPoints", DSET_ID_NPTS, ERROR)
-   CALL H5DREAD_F(DSET_ID_NPTS, H5T_STD_I32LE, NPOINTS, START1, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_NPTS, ERROR)
-   
-   IF (SL3D) THEN
-      NCONNECTIONS=8 ! 3-D slice
-   ELSE
-      NCONNECTIONS=4 ! 2-D slice
-   ENDIF
-   
-   NPOINTS_TOTAL=0
-   NCELLS_TOTAL=0
-   NCELLS_ACCUM=0
-   NPOINTS_ACCUM=0
-   NOFFSETS_TOTAL=0
-   NOFFSETS_ACCUM = 0
-   NCONN_TOTAL = 0
-   NPIECES = 0
-   NCONN_ACCUM = 0
-   NPIECES_ACCUM = 0
-   NCELLS_MAX = 0
-   NPOINTS_MAX = 0
-   NCONN_MAX = 0
-   NOFFSETS_MAX = 0
-   
-   MESH_LOOP_HDF_COUNT: DO NMNM=1,NMESHES
-      NPOINTS_TOTAL = NPOINTS_TOTAL + NPOINTS(NMNM) !+ NVERTS*3
-      NCELLS_TOTAL = NCELLS_TOTAL + NCELLS(NMNM) !+ NFACES*3
-      NOFFSETS_TOTAL = NOFFSETS_TOTAL + NCELLS(NMNM) + 1
-      NCONN_TOTAL = NCONN_TOTAL + NCELLS(NMNM)*NCONNECTIONS
-      NPIECES = NPIECES + 1
-      NCELLS_MAX = MAX(NCELLS_MAX,NCELLS(NMNM))
-      NPOINTS_MAX = MAX(NPOINTS_MAX,NPOINTS(NMNM))
-      NOFFSETS_MAX = MAX(NOFFSETS_MAX,NCELLS(NMNM) + 1)
-      NCONN_MAX = MAX(NCONN_MAX,NCELLS(NMNM)*NCONNECTIONS)
-   ENDDO MESH_LOOP_HDF_COUNT
-   
-   START1 = NCONN_MAX
-   EXTENT1 = NCONN_TOTAL
-   CALL PARALLEL_INIT_I32(GROUP_ID1, TRIM("Connectivity"), CRP_LIST, 1,&
-      START1, EXTENT1, DSET_ID_CON, PLIST_ID) ! Connectivity
-   START1 = NOFFSETS_MAX
-   EXTENT1 = NOFFSETS_TOTAL
-   CALL PARALLEL_INIT_I32(GROUP_ID1, TRIM("Offsets"), CRP_LIST, 1,&
-      START1, EXTENT1, DSET_ID_OFF, PLIST_ID) ! Offsets
-   START2(1:2) = INT((/3, NPOINTS_MAX/),HSIZE_T)
-   EXTENT2(1:2) = INT((/3, NPOINTS_TOTAL/),HSIZE_T)
-   CALL PARALLEL_INIT_F32(GROUP_ID1, TRIM("Points"), CRP_LIST, 2,&
-      START2, EXTENT2, DSET_ID_PTS, PLIST_ID) ! Points
-   START1 = NCELLS_MAX
-   EXTENT1 = NCELLS_TOTAL
-   CALL PARALLEL_INIT_U8(GROUP_ID1, TRIM("Types"), CRP_LIST, 1,&
-      START1, EXTENT1, DSET_ID_TYP, PLIST_ID) ! Types
-   
-   CALL POINT_TO_MESH(NM)
-   NQT = MESHES(1)%N_SLCF_VTK
-   MESH_LOOP_HDF: DO NMNM=1,NMESHES
-      IF (NMNM/=NM) THEN
-         NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS(NMNM)
-         NCELLS_ACCUM = NCELLS_ACCUM + NCELLS(NMNM)
-         !IF (NCELLS(NMNM) > 0) NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS(NMNM) + 1
-         NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS(NMNM) + 1
-         NCONN_ACCUM = NCONN_ACCUM + NCELLS(NMNM)*NCONNECTIONS
-         NPIECES_ACCUM = NPIECES_ACCUM+1
-         CYCLE MESH_LOOP_HDF
-      ENDIF
-      M => MESHES(NMNM)
-      
-      IF (PROCESS(NMNM)/=MY_RANK) THEN
-         ALLOCATE(VERTICES(3,0))
-         ALLOCATE(OFFSETS(0))
-         ALLOCATE(VTKC_TYPE(0))
-         ALLOCATE(CONNECT(0))
-         START1 = NCONN_ACCUM
-         EXTENT1 = 0
-         START2(1:2) = INT((/0,NPOINTS_ACCUM/),HSIZE_T)
-         EXTENT2(1:2) = INT((/3, 0/),HSIZE_T)
-         START3 = NOFFSETS_ACCUM
-         EXTENT3 = 0
-         START4 = NCELLS_ACCUM
-         EXTENT4 = 0
-      ELSEIF (NCELLS(NMNM)==0) THEN
-         ALLOCATE(VERTICES(3,NCELLS(NMNM)))
-         ALLOCATE(OFFSETS(NCELLS(NMNM)))
-         ALLOCATE(VTKC_TYPE(NCELLS(NMNM)))
-         ALLOCATE(CONNECT(NCELLS(NMNM)*NCONNECTIONS))
-         START1 = NCONN_ACCUM
-         EXTENT1 = NCELLS(NMNM)*NCONNECTIONS
-         START2(1:2) = INT((/0,NPOINTS_ACCUM/),HSIZE_T)
-         EXTENT2(1:2) = INT((/3, NPOINTS(NMNM)/),HSIZE_T)
-         START3 = NOFFSETS_ACCUM
-         EXTENT3 = 0 !NCELLS(NMNM)+1
-         START4 = NCELLS_ACCUM
-         EXTENT4 = 0 !NCELLS(NMNM)
-         VERTICES = 0
-         OFFSETS = 0
-         VTKC_TYPE = 0
-         CONNECT = 0
-      ELSE
-         QUANTITY_LOOPB: DO IQ=1,NQT
-            SL => SLICE(IQ)
-            IF (TRIM(SL%SLCF_NAME)/=TRIM(SLCFNAME)) CYCLE QUANTITY_LOOPB
-            CALL BUILD_VTK_SLICE_GEOMETRY2(NMNM, SL, NTSL, NC, NP, VERTICES, CONNECT, OFFSETS, VTKC_TYPE)
-            EXIT
-         ENDDO QUANTITY_LOOPB
-         START1 = NCONN_ACCUM
-         EXTENT1 = NCELLS(NMNM)*NCONNECTIONS
-         START2(1:2) = INT((/0,NPOINTS_ACCUM/),HSIZE_T)
-         EXTENT2(1:2) = INT((/3, NPOINTS(NMNM)/),HSIZE_T)
-         START3 = NOFFSETS_ACCUM
-         EXTENT3 = NCELLS(NMNM)+1
-         START4 = NCELLS_ACCUM
-         EXTENT4 = NCELLS(NMNM)
-      ENDIF
-      
-      ! Write connectivity data to file
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_CON, PLIST_ID, START1, EXTENT1, CONNECT)
-      
-      ! Write point data to file
-      CALL PARALLEL_WRITE_F32(2, DSET_ID_PTS, PLIST_ID, START2, EXTENT2, VERTICES)
-      
-      ! Write offsets data to file
-      CALL PARALLEL_WRITE_I32(1, DSET_ID_OFF, PLIST_ID, START3, EXTENT3, OFFSETS)
-      
-      ! Write types data to file
-      CALL PARALLEL_WRITE_U8(1, DSET_ID_TYP, PLIST_ID, START4, EXTENT4, VTKC_TYPE)
-      
-      DEALLOCATE(VERTICES)
-      DEALLOCATE(OFFSETS)
-      DEALLOCATE(CONNECT)
-      DEALLOCATE(VTKC_TYPE)
-      NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS(NMNM)
-      NCELLS_ACCUM = NCELLS_ACCUM + NCELLS(NMNM)
-      !IF (NCELLS(NM)>0) NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS(NM) + 1
-      NOFFSETS_ACCUM = NOFFSETS_ACCUM + NCELLS(NMNM) + 1
-      NCONN_ACCUM = NCONN_ACCUM + NCELLS(NMNM)*NCONNECTIONS
-      NPIECES_ACCUM = NPIECES_ACCUM+1
-   ENDDO MESH_LOOP_HDF
-   
-   ! Close HDF5 datasets
-   CALL VTK_DSET_RELEASE(DSET_ID_CON, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_OFF, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_PTS, ERROR)
-   CALL VTK_DSET_RELEASE(DSET_ID_TYP, ERROR)
-   !CALL H5PCLOSE_F(PLIST_ID, ERROR)
-   
-   
-END SUBROUTINE WRITE_VTKHDF_SLICE_CELL_FILE_NOOPEN
-
-
-
-
-
 !> \brief Return the shared collective data-transfer property list, creating it once
-
 !> \brief Look up an already open dataset handle
 !>
 !> \param GROUP_ID Group the dataset lives in
@@ -3530,7 +1395,7 @@ VTK_DSET_CACHE_ID(VTK_DSET_CACHE_N)    = DSET_ID
 END SUBROUTINE VTK_DSET_CACHE_ADD
 
 
-!> \brief Release a dataset handle obtained from PARALLEL_INIT_*
+!> \brief Release a dataset handle obtained from PARALLEL_INIT
 !>
 !> \param DSET_ID Handle to release
 !> \param ERROR HDF5 error flag
@@ -3588,23 +1453,11 @@ END FUNCTION VTK_IS_STEPS_GROUP
 
 
 !> \brief Return the data transfer property list shared by every VTKHDF write
-
-
 !>
-
-
 !> \param PLIST_ID Data transfer property list
-
-
 !>
-
-
 !> Created on first use and kept for the run.  Creating one per dataset access,
-
-
 !> as this once did, leaked a property list on every write.
-
-
 
 SUBROUTINE GET_VTK_DXPL(PLIST_ID)
    INTEGER(HID_T), INTENT(OUT) :: PLIST_ID
@@ -3646,29 +1499,12 @@ END SUBROUTINE GET_VTK_DCPL
 
 
 !> \brief Clamp a requested chunk size into a range HDF5 handles efficiently
-
-
 !>
-
-
 !> \param RANK Dataset rank
-
-
 !> \param DDIM Requested chunk dimensions
-
-
 !> \param CHUNK Chunk dimensions to use (out)
-
-
 !>
-
-
-!> A chunk of one element costs a B-tree entry and a filter pipeline pass each;
-
-
-!> a chunk of a whole mesh blows past the chunk cache.
-
-
+!> Callers ask for the chunk that suits how the dataset grows; this only caps it.
 
 PURE SUBROUTINE VTK_CHUNK_DIMS(RANK,DDIM,CHUNK)
    INTEGER, INTENT(IN) :: RANK
@@ -3678,256 +1514,71 @@ PURE SUBROUTINE VTK_CHUNK_DIMS(RANK,DDIM,CHUNK)
    DO I=1,RANK
       CHUNK(I) = DDIM(I)
    ENDDO
-   CHUNK(RANK) = MIN(MAX(CHUNK(RANK),VTK_CHUNK_MIN),VTK_CHUNK_MAX)
+   CHUNK(RANK) = MIN(MAX(CHUNK(RANK),1_HSIZE_T),VTK_CHUNK_MAX)
 END SUBROUTINE VTK_CHUNK_DIMS
 
 
-!> \brief Open, or create on first use, a 32 bit real dataset
-
-
+!> \brief Open, or create on first use, a dataset
 !>
-
-
+!> \param TYPE_ID HDF5 type of the dataset's elements
 !> \param GROUP_ID Group the dataset lives in
-
-
 !> \param SNAME Dataset name
-
-
 !> \param CRP_LIST Dataset creation property list, used when the dataset is created
-
-
 !> \param RANK Dataset rank
-
-
 !> \param DDIM Requested chunk dimensions
-
-
 !> \param CDIM Initial dataset dimensions
-
-
 !> \param DSET_ID Open dataset handle (out)
-
-
 !> \param PLIST_ID Data transfer property list for the write that follows (out)
-
-
 !> \param MDIM Maximum dimensions, present when the dataset grows over time
-
-
 !> \param NOFILTER Create the dataset without the filter pipeline
+!>
+!> The handle is cached, so later calls for the same dataset return it without touching the file.
 
+SUBROUTINE PARALLEL_INIT(TYPE_ID, GROUP_ID, SNAME, CRP_LIST, RANK, DDIM, CDIM, DSET_ID, PLIST_ID, MDIM, NOFILTER)
+INTEGER(HID_T), INTENT(IN) :: TYPE_ID, GROUP_ID
+INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST, PLIST_ID
+INTEGER, INTENT(IN) :: RANK
+INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN) :: CDIM, DDIM
+INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN), OPTIONAL :: MDIM
+LOGICAL, INTENT(IN), OPTIONAL :: NOFILTER
+CHARACTER(LEN=*), INTENT(IN) :: SNAME
+INTEGER(HID_T), INTENT(OUT) :: DSET_ID
+INTEGER(HID_T) :: DATASPACE
+INTEGER(HSIZE_T), DIMENSION(RANK) :: CHUNK
+INTEGER :: ERROR
+LOGICAL :: LINK_EXISTS, TINY_CHUNK
 
-
-SUBROUTINE PARALLEL_INIT_F32(GROUP_ID, SNAME, CRP_LIST, RANK, DDIM, CDIM, DSET_ID, PLIST_ID, MDIM, NOFILTER)
-   INTEGER(HID_T), INTENT(IN) :: GROUP_ID               ! Memory identifiers
-   INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST, PLIST_ID  ! Memory identifiers
-   INTEGER, INTENT(IN)     ::   RANK    ! Dataset rank
-   INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN) :: CDIM, DDIM
-   INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN), OPTIONAL :: MDIM
-   LOGICAL, INTENT(IN), OPTIONAL :: NOFILTER
-   CHARACTER(LEN=*), INTENT(IN) :: SNAME
-   INTEGER(HID_T), INTENT(OUT) :: DSET_ID  ! Memory identifiers
-   INTEGER(HID_T) :: DATASPACE
-   INTEGER(HSIZE_T), DIMENSION(RANK) :: CHUNK
-   INTEGER     ::   ERROR ! Error flag
-   LOGICAL :: LINK_EXISTS, TINY_CHUNK
-   IF (VTK_DSET_CACHE_FIND(GROUP_ID, SNAME, DSET_ID)) THEN
-      CALL GET_VTK_DXPL(PLIST_ID)
-      RETURN
-   ENDIF
-   CALL H5LEXISTS_F(GROUP_ID, SNAME, LINK_EXISTS, ERROR)
-   IF (.NOT.LINK_EXISTS) THEN
-      TINY_CHUNK = VTK_IS_STEPS_GROUP(GROUP_ID)
-      IF (PRESENT(NOFILTER)) TINY_CHUNK = TINY_CHUNK .OR. NOFILTER
-      IF (PRESENT(MDIM)) THEN
-         CALL H5SCREATE_SIMPLE_F(RANK, CDIM, DATASPACE, ERROR, MDIM)
-         CALL VTK_CHUNK_DIMS(RANK, DDIM, CHUNK)
-      ELSE
-         CALL H5SCREATE_SIMPLE_F(RANK, CDIM, DATASPACE, ERROR)
-         CHUNK(1:RANK) = DDIM(1:RANK)
-      ENDIF
-      CALL GET_VTK_DCPL(CRP_LIST, RANK, CHUNK, TINY_CHUNK)
-      CALL H5DCREATE_F(GROUP_ID, SNAME, H5T_IEEE_F32LE, DATASPACE, DSET_ID, ERROR, CRP_LIST)
-      CALL H5PCLOSE_F(CRP_LIST, ERROR)
-      CALL GET_VTK_DXPL(PLIST_ID)
-      CALL H5SCLOSE_F(DATASPACE, ERROR)
-      CALL VTK_DSET_CACHE_ADD(GROUP_ID, SNAME, DSET_ID)
+CALL GET_VTK_DXPL(PLIST_ID)
+IF (VTK_DSET_CACHE_FIND(GROUP_ID, SNAME, DSET_ID)) RETURN
+CALL H5LEXISTS_F(GROUP_ID, SNAME, LINK_EXISTS, ERROR)
+IF (LINK_EXISTS) THEN
+   CALL H5DOPEN_F(GROUP_ID, SNAME, DSET_ID, ERROR)
+ELSE
+   TINY_CHUNK = VTK_IS_STEPS_GROUP(GROUP_ID)
+   IF (PRESENT(NOFILTER)) TINY_CHUNK = TINY_CHUNK .OR. NOFILTER
+   IF (PRESENT(MDIM)) THEN
+      CALL H5SCREATE_SIMPLE_F(RANK, CDIM, DATASPACE, ERROR, MDIM)
+      CALL VTK_CHUNK_DIMS(RANK, DDIM, CHUNK)
    ELSE
-      CALL H5DOPEN_F(GROUP_ID, SNAME, DSET_ID, ERROR)
-      CALL GET_VTK_DXPL(PLIST_ID)
-      CALL VTK_DSET_CACHE_ADD(GROUP_ID, SNAME, DSET_ID)
+      CALL H5SCREATE_SIMPLE_F(RANK, CDIM, DATASPACE, ERROR)
+      CHUNK(1:RANK) = DDIM(1:RANK)
    ENDIF
-END SUBROUTINE PARALLEL_INIT_F32
-
-!> \brief Open, or create on first use, a 32 bit integer dataset
-
-!>
-
-!> \param GROUP_ID Group the dataset lives in
-
-!> \param SNAME Dataset name
-
-!> \param CRP_LIST Dataset creation property list, used when the dataset is created
-
-!> \param RANK Dataset rank
-
-!> \param DDIM Requested chunk dimensions
-
-!> \param CDIM Initial dataset dimensions
-
-!> \param DSET_ID Open dataset handle (out)
-
-!> \param PLIST_ID Data transfer property list for the write that follows (out)
-
-!> \param MDIM Maximum dimensions, present when the dataset grows over time
-
-
-SUBROUTINE PARALLEL_INIT_I32(GROUP_ID, SNAME, CRP_LIST, RANK, DDIM, CDIM, DSET_ID, PLIST_ID, MDIM)
-   INTEGER(HID_T), INTENT(IN) :: GROUP_ID               ! Memory identifiers
-   INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST, PLIST_ID  ! Memory identifiers
-   INTEGER, INTENT(IN)     ::   RANK    ! Dataset rank
-   INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN) :: CDIM, DDIM
-   INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN), OPTIONAL :: MDIM
-   CHARACTER(LEN=*), INTENT(IN) :: SNAME
-   INTEGER(HID_T), INTENT(OUT) :: DSET_ID  ! Memory identifiers
-   INTEGER(HID_T) :: DATASPACE
-   INTEGER(HSIZE_T), DIMENSION(RANK) :: CHUNK
-   INTEGER     ::   ERROR ! Error flag
-   LOGICAL :: LINK_EXISTS, TINY_CHUNK
-   IF (VTK_DSET_CACHE_FIND(GROUP_ID, SNAME, DSET_ID)) THEN
-      CALL GET_VTK_DXPL(PLIST_ID)
-      RETURN
-   ENDIF
-   CALL H5LEXISTS_F(GROUP_ID, SNAME, LINK_EXISTS, ERROR)
-   IF (.NOT.LINK_EXISTS) THEN
-      TINY_CHUNK = VTK_IS_STEPS_GROUP(GROUP_ID)
-      IF (PRESENT(MDIM)) THEN
-         CALL H5SCREATE_SIMPLE_F(RANK, CDIM, DATASPACE, ERROR, MDIM)
-         CALL VTK_CHUNK_DIMS(RANK, DDIM, CHUNK)
-      ELSE
-         CALL H5SCREATE_SIMPLE_F(RANK, CDIM, DATASPACE, ERROR)
-         CHUNK(1:RANK) = DDIM(1:RANK)
-      ENDIF
-      CALL GET_VTK_DCPL(CRP_LIST, RANK, CHUNK, TINY_CHUNK)
-      CALL H5DCREATE_F(GROUP_ID, SNAME, H5T_STD_I32LE, DATASPACE, DSET_ID, ERROR, CRP_LIST)
-      CALL H5PCLOSE_F(CRP_LIST, ERROR)
-      CALL GET_VTK_DXPL(PLIST_ID)
-      CALL H5SCLOSE_F(DATASPACE, ERROR)
-      CALL VTK_DSET_CACHE_ADD(GROUP_ID, SNAME, DSET_ID)
-   ELSE
-      CALL H5DOPEN_F(GROUP_ID, SNAME, DSET_ID, ERROR)
-      CALL GET_VTK_DXPL(PLIST_ID)
-      CALL VTK_DSET_CACHE_ADD(GROUP_ID, SNAME, DSET_ID)
-   ENDIF
-END SUBROUTINE PARALLEL_INIT_I32
-
-!> \brief Open, or create on first use, an unsigned 8 bit integer dataset
-
-!>
-
-!> \param GROUP_ID Group the dataset lives in
-
-!> \param SNAME Dataset name
-
-!> \param CRP_LIST Dataset creation property list, used when the dataset is created
-
-!> \param RANK Dataset rank
-
-!> \param DDIM Requested chunk dimensions
-
-!> \param CDIM Initial dataset dimensions
-
-!> \param DSET_ID Open dataset handle (out)
-
-!> \param PLIST_ID Data transfer property list for the write that follows (out)
-
-!> \param MDIM Maximum dimensions, present when the dataset grows over time
-
-
-SUBROUTINE PARALLEL_INIT_U8(GROUP_ID, SNAME, CRP_LIST, RANK, DDIM, CDIM, DSET_ID, PLIST_ID, MDIM)
-   INTEGER(HID_T), INTENT(IN) :: GROUP_ID               ! Memory identifiers
-   INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST, PLIST_ID  ! Memory identifiers
-   INTEGER, INTENT(IN)     ::   RANK    ! Dataset rank
-   INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN) :: CDIM, DDIM
-   INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN), OPTIONAL :: MDIM
-   CHARACTER(LEN=*), INTENT(IN) :: SNAME
-   INTEGER(HID_T), INTENT(OUT) :: DSET_ID  ! Memory identifiers
-   INTEGER(HID_T) :: DATASPACE
-   INTEGER(HSIZE_T), DIMENSION(RANK) :: CHUNK
-   INTEGER     ::   ERROR ! Error flag
-   LOGICAL :: LINK_EXISTS, TINY_CHUNK
-   IF (VTK_DSET_CACHE_FIND(GROUP_ID, SNAME, DSET_ID)) THEN
-      CALL GET_VTK_DXPL(PLIST_ID)
-      RETURN
-   ENDIF
-   CALL H5LEXISTS_F(GROUP_ID, SNAME, LINK_EXISTS, ERROR)
-   IF (.NOT.LINK_EXISTS) THEN
-      TINY_CHUNK = VTK_IS_STEPS_GROUP(GROUP_ID)
-      IF (PRESENT(MDIM)) THEN
-         CALL H5SCREATE_SIMPLE_F(RANK, CDIM, DATASPACE, ERROR, MDIM)
-         CALL VTK_CHUNK_DIMS(RANK, DDIM, CHUNK)
-      ELSE
-         CALL H5SCREATE_SIMPLE_F(RANK, CDIM, DATASPACE, ERROR)
-         CHUNK(1:RANK) = DDIM(1:RANK)
-      ENDIF
-      CALL GET_VTK_DCPL(CRP_LIST, RANK, CHUNK, TINY_CHUNK)
-      CALL H5DCREATE_F(GROUP_ID, SNAME, H5T_STD_U8LE, DATASPACE, DSET_ID, ERROR, CRP_LIST)
-      CALL H5PCLOSE_F(CRP_LIST, ERROR)
-      CALL GET_VTK_DXPL(PLIST_ID)
-      CALL H5SCLOSE_F(DATASPACE, ERROR)
-      CALL VTK_DSET_CACHE_ADD(GROUP_ID, SNAME, DSET_ID)
-   ELSE 
-      CALL H5DOPEN_F(GROUP_ID, SNAME, DSET_ID, ERROR)
-      CALL GET_VTK_DXPL(PLIST_ID)
-      CALL VTK_DSET_CACHE_ADD(GROUP_ID, SNAME, DSET_ID)
-   ENDIF
-END SUBROUTINE PARALLEL_INIT_U8
-
-!> \brief Append integers to the end of a rank one dataset
-
-!>
-
-!> \param DSET_ID Open dataset handle
-
-!> \param PLIST_ID Data transfer property list
-
-!> \param INDATA Values to append
-
-!> \param N Number of values
-
-
-SUBROUTINE APPEND_RANK1_DATASET_I32(DSET_ID,PLIST_ID,INDATA,N)
-   INTEGER, INTENT(IN)     ::   N    ! Dataset rank
-   INTEGER(IB32), DIMENSION(N), INTENT(IN) :: INDATA
-   INTEGER(HID_T), INTENT(INOUT) :: PLIST_ID  ! Memory identifiers
-   INTEGER(HSIZE_T), DIMENSION(1) :: SIZE1, MDIM, CDIM, OFFSET, COUNT
-   INTEGER(HID_T), INTENT(IN) :: DSET_ID  ! Memory identifiers
-   INTEGER(HID_T) :: DATASPACE
-   INTEGER     ::   ERROR ! Error flag
-   
-   COUNT = SIZE(INDATA)
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE, CDIM, MDIM, ERROR)
-   SIZE1 = CDIM(1)+COUNT
-   OFFSET = CDIM
+   CALL GET_VTK_DCPL(CRP_LIST, RANK, CHUNK, TINY_CHUNK)
+   CALL H5DCREATE_F(GROUP_ID, SNAME, TYPE_ID, DATASPACE, DSET_ID, ERROR, CRP_LIST)
+   CALL H5PCLOSE_F(CRP_LIST, ERROR)
    CALL H5SCLOSE_F(DATASPACE, ERROR)
-   CALL H5DSET_EXTENT_F(DSET_ID, SIZE1, ERROR)
-   CALL PARALLEL_WRITE_I32(1, DSET_ID, PLIST_ID, OFFSET, COUNT, INDATA)
-END SUBROUTINE APPEND_RANK1_DATASET_I32
+ENDIF
+CALL VTK_DSET_CACHE_ADD(GROUP_ID, SNAME, DSET_ID)
+
+END SUBROUTINE PARALLEL_INIT
+
 
 !> \brief Append reals to the end of a rank one dataset
-
 !>
-
 !> \param DSET_ID Open dataset handle
-
 !> \param PLIST_ID Data transfer property list
-
 !> \param INDATA Values to append
-
 !> \param N Number of values
-
 
 SUBROUTINE APPEND_RANK1_DATASET_F32(DSET_ID,PLIST_ID,INDATA,N)
    INTEGER, INTENT(IN)     ::   N    ! Dataset rank
@@ -3937,7 +1588,7 @@ SUBROUTINE APPEND_RANK1_DATASET_F32(DSET_ID,PLIST_ID,INDATA,N)
    INTEGER(HID_T), INTENT(IN) :: DSET_ID  ! Memory identifiers
    INTEGER(HID_T) :: DATASPACE
    INTEGER     ::   ERROR ! Error flag
-   
+
    COUNT = SIZE(INDATA)
    CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
    CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE, CDIM, MDIM, ERROR)
@@ -3949,21 +1600,13 @@ SUBROUTINE APPEND_RANK1_DATASET_F32(DSET_ID,PLIST_ID,INDATA,N)
 END SUBROUTINE APPEND_RANK1_DATASET_F32
 
 !> \brief Write reals into a hyperslab of a dataset
-
 !>
-
 !> \param RANK Dataset rank
-
 !> \param DSET_ID Open dataset handle
-
 !> \param PLIST_ID Data transfer property list
-
 !> \param OFFSET Where the hyperslab starts
-
 !> \param COUNT Extent of the hyperslab
-
 !> \param DATA Values to write
-
 
 SUBROUTINE PARALLEL_WRITE_F32(RANK, DSET_ID,&
    PLIST_ID, OFFSET, COUNT, DATA)
@@ -3973,7 +1616,7 @@ SUBROUTINE PARALLEL_WRITE_F32(RANK, DSET_ID,&
    REAL(FB), DIMENSION(*), INTENT(IN) :: DATA
    INTEGER     ::   ERROR ! Error flag
    INTEGER(HID_T) :: MEMSPACE, DATASPACE
-   
+
    CALL H5SCREATE_SIMPLE_F (RANK, COUNT, MEMSPACE, ERROR)
    CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
    CALL H5SSELECT_HYPERSLAB_F(DATASPACE, H5S_SELECT_SET_F, OFFSET, COUNT, ERROR)
@@ -3983,90 +1626,14 @@ SUBROUTINE PARALLEL_WRITE_F32(RANK, DSET_ID,&
    CALL H5SCLOSE_F(DATASPACE, ERROR)
 END SUBROUTINE PARALLEL_WRITE_F32
 
-!> \brief Write 32 bit integers into a hyperslab of a dataset
-
-!>
-
-!> \param RANK Dataset rank
-
-!> \param DSET_ID Open dataset handle
-
-!> \param PLIST_ID Data transfer property list
-
-!> \param OFFSET Where the hyperslab starts
-
-!> \param COUNT Extent of the hyperslab
-
-!> \param DATA Values to write
-
-
-SUBROUTINE PARALLEL_WRITE_I32(RANK, DSET_ID,&
-   PLIST_ID, OFFSET, COUNT, DATA)
-   INTEGER(HID_T), INTENT(IN) :: DSET_ID, PLIST_ID  ! Memory identifiers
-   INTEGER, INTENT(IN)     ::   RANK    ! Dataset rank
-   INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN) :: OFFSET, COUNT ! Attribute dimension
-   INTEGER(IB32), DIMENSION(*), INTENT(IN) :: DATA
-   INTEGER     ::   ERROR ! Error flag
-   INTEGER(HID_T) :: MEMSPACE, DATASPACE
-   
-   CALL H5SCREATE_SIMPLE_F (RANK, COUNT, MEMSPACE, ERROR)
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SSELECT_HYPERSLAB_F(DATASPACE, H5S_SELECT_SET_F, OFFSET, COUNT, ERROR)
-   CALL H5DWRITE_F(DSET_ID, H5T_STD_I32LE, DATA, COUNT, ERROR, &
-        MEM_SPACE_ID = MEMSPACE, FILE_SPACE_ID = DATASPACE, XFER_PRP = PLIST_ID)
-   CALL H5SCLOSE_F(MEMSPACE, ERROR)
-   CALL H5SCLOSE_F(DATASPACE, ERROR)
-END SUBROUTINE PARALLEL_WRITE_I32
-
-!> \brief Write unsigned 8 bit integers into a hyperslab of a dataset
-
-!>
-
-!> \param RANK Dataset rank
-
-!> \param DSET_ID Open dataset handle
-
-!> \param PLIST_ID Data transfer property list
-
-!> \param OFFSET Where the hyperslab starts
-
-!> \param COUNT Extent of the hyperslab
-
-!> \param DATA Values to write
-
-
-SUBROUTINE PARALLEL_WRITE_U8(RANK, DSET_ID,&
-   PLIST_ID, OFFSET, COUNT, DATA)
-   INTEGER(HID_T), INTENT(IN) :: DSET_ID, PLIST_ID  ! Memory identifiers
-   INTEGER, INTENT(IN)     ::   RANK    ! Dataset rank
-   INTEGER(HSIZE_T), DIMENSION(*), INTENT(IN) :: OFFSET, COUNT ! Attribute dimension
-   INTEGER(IB8), DIMENSION(*), INTENT(IN) :: DATA
-   INTEGER     ::   ERROR ! Error flag
-   INTEGER(HID_T) :: MEMSPACE, DATASPACE
-   
-   CALL H5SCREATE_SIMPLE_F (RANK, COUNT, MEMSPACE, ERROR)
-   CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-   CALL H5SSELECT_HYPERSLAB_F(DATASPACE, H5S_SELECT_SET_F, OFFSET, COUNT, ERROR)
-   CALL H5DWRITE_F(DSET_ID, H5T_STD_U8LE, DATA, COUNT, ERROR, &
-        MEM_SPACE_ID = MEMSPACE, FILE_SPACE_ID = DATASPACE, XFER_PRP = PLIST_ID)
-   CALL H5SCLOSE_F(MEMSPACE, ERROR)
-   CALL H5SCLOSE_F(DATASPACE, ERROR)
-END SUBROUTINE PARALLEL_WRITE_U8
 
 !> \brief Write the VTKHDF format version as an attribute
-
 !>
-
 !> \param GROUP_ID Group to attach the attribute to
-
 !> \param ADIMS Attribute dimensions
-
 !> \param ARANK Attribute rank
-
 !> \param ANAME Attribute name
-
 !> \param ATTR_DATA Version numbers
-
 
 SUBROUTINE ADD_VERSION(GROUP_ID,ADIMS,ARANK,ANAME,ATTR_DATA)
    INTEGER(HID_T) :: ATTR_ID, ASPACE_ID, GROUP_ID             ! Identifiers
@@ -4075,7 +1642,7 @@ SUBROUTINE ADD_VERSION(GROUP_ID,ADIMS,ARANK,ANAME,ATTR_DATA)
    INTEGER :: ERROR                                           ! Error flag
    CHARACTER(LEN=*), INTENT(IN) :: ANAME                      ! Attribute name
    INTEGER(HSIZE_T), DIMENSION(:), INTENT(IN) :: ATTR_DATA(:) ! Attribute data
-   
+
    CALL H5SCREATE_SIMPLE_F(ARANK, ADIMS, ASPACE_ID, ERROR)
    CALL H5ACREATE_F(GROUP_ID, TRIM(ANAME), H5T_STD_I32LE, ASPACE_ID, ATTR_ID, ERROR)
    CALL H5AWRITE_F(ATTR_ID, H5T_STD_I32LE, ATTR_DATA, ADIMS, ERROR)
@@ -4084,19 +1651,12 @@ SUBROUTINE ADD_VERSION(GROUP_ID,ADIMS,ARANK,ANAME,ATTR_DATA)
 END SUBROUTINE ADD_VERSION
 
 !> \brief Write a 32 bit real attribute
-
 !>
-
 !> \param GROUP_ID Group to attach the attribute to
-
 !> \param ADIMS Attribute dimensions
-
 !> \param ARANK Attribute rank
-
 !> \param ANAME Attribute name
-
 !> \param ATTR_DATA Attribute values
-
 
 SUBROUTINE ADD_ATTRIBUTE_F32(GROUP_ID,ADIMS,ARANK,ANAME,ATTR_DATA)
    INTEGER(HID_T) :: ATTR_ID, ASPACE_ID, GROUP_ID             ! Identifiers
@@ -4114,19 +1674,12 @@ SUBROUTINE ADD_ATTRIBUTE_F32(GROUP_ID,ADIMS,ARANK,ANAME,ATTR_DATA)
 END SUBROUTINE ADD_ATTRIBUTE_F32
 
 !> \brief Write a character attribute
-
 !>
-
 !> \param GROUP_ID Group to attach the attribute to
-
 !> \param DATA_DIMS Attribute dimensions
-
 !> \param ANAME Attribute name
-
 !> \param ATTR_DATA Attribute value
-
 !> \param ALEN Length of the attribute string
-
 
 SUBROUTINE ADD_ATTRIBUTE_CHAR(GROUP_ID,DATA_DIMS,ANAME,ATTR_DATA,ALEN)
    INTEGER(HID_T) :: ATTR_ID, ASPACE_ID, GROUP_ID, ATYPE_ID   ! Identifiers
@@ -4135,7 +1688,7 @@ SUBROUTINE ADD_ATTRIBUTE_CHAR(GROUP_ID,DATA_DIMS,ANAME,ATTR_DATA,ALEN)
    INTEGER     ::   ERROR                                     ! Error flag
    CHARACTER(LEN=*), INTENT(IN) :: ANAME
    CHARACTER(LEN=*), INTENT(IN) :: ATTR_DATA
-   
+
    CALL H5SCREATE_F(H5S_SCALAR_F, ASPACE_ID, ERROR)
    CALL H5TCOPY_F(H5T_NATIVE_CHARACTER, ATYPE_ID, ERROR)
    CALL H5TSET_SIZE_F(ATYPE_ID, ALEN, ERROR)
@@ -4148,23 +1701,14 @@ SUBROUTINE ADD_ATTRIBUTE_CHAR(GROUP_ID,DATA_DIMS,ANAME,ATTR_DATA,ALEN)
 END SUBROUTINE ADD_ATTRIBUTE_CHAR
 
 !> \brief Write an integer attribute, replacing it if it is already there
-
 !>
-
 !> \param GROUP_ID Group to attach the attribute to
-
 !> \param DATA_DIMS Attribute dimensions
-
 !> \param ANAME Attribute name
-
 !> \param ATTR_DATA Attribute value
-
 !>
-
 !> The number of output times written so far is kept this way, so it is rewritten
-
 !> at every output time.
-
 
 SUBROUTINE ADD_ATTRIBUTE_INT(GROUP_ID,DATA_DIMS,ANAME,ATTR_DATA)
    INTEGER(HID_T) :: ATTR_ID, ASPACE_ID, GROUP_ID   ! Identifiers
@@ -4173,7 +1717,7 @@ SUBROUTINE ADD_ATTRIBUTE_INT(GROUP_ID,DATA_DIMS,ANAME,ATTR_DATA)
    CHARACTER(LEN=*), INTENT(IN) :: ANAME
    INTEGER(HID_T), INTENT(IN) :: ATTR_DATA
    LOGICAL :: LINK_EXISTS
-   
+
    CALL H5SCREATE_F(H5S_SCALAR_F, ASPACE_ID, ERROR)
    CALL H5AEXISTS_F(GROUP_ID, TRIM(ANAME), LINK_EXISTS, ERROR)
    IF (.NOT.LINK_EXISTS) THEN
@@ -4212,23 +1756,11 @@ END FUNCTION GET_PART_CLASS_COLOR
 
 
 !> \brief Write a Python script that loads the VTKHDF output into ParaView
-
-
 !>
-
-
 !> \param NMESHES Number of meshes
-
-
 !>
-
-
 !> The script finds the files next to itself, so it works whether ParaView is
-
-
 !> running locally or against a remote server.
-
-
 
 SUBROUTINE WRITE_PARAVIEW_STATE_FILE(NMESHES)
 USE OUTPUT_CLOCKS
@@ -4415,7 +1947,6 @@ WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.SelectTCoordArray = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.SelectNormalArray = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.SelectTangentArray = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.OSPRayScaleFunction = piecewisefunction"
-!WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.Assembly = ''"
 WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.SelectOrientationVectors = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.ScaleFactor = 1.5493113040924074"
 WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.SelectScaleArray = 'None'"
@@ -4431,8 +1962,6 @@ WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.PolarAxes = polaraxesrep"
 WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.SelectInputVectors = [None, '']"
 WRITE(LU_PARAVIEW,'(A)') "    stlDisplay.WriteLog = ''"
 WRITE(LU_PARAVIEW,'(A)') "# Load data files"
-!WRITE(LU_PARAVIEW,'(A,A)') "sm3dFiles = [indir+sep+rdir+sep+x for x in fileList ",&
-!                            "if ('_SM3D_' in x) and ('.vtkhdf' in x)]"
 WRITE(LU_PARAVIEW,'(A)') "sm3dFiles = [indir+sep+rdir+sep+chid+'_SM3D.vtkhdf']"
 WRITE(LU_PARAVIEW,'(A)') "if os.path.exists(sm3dFiles[0]) is False: sm3dFiles = []"
 WRITE(LU_PARAVIEW,'(A,A)') "sl2dxFiles = [indir+sep+rdir+sep+x for x in fileList ",&
@@ -4448,13 +1977,6 @@ WRITE(LU_PARAVIEW,'(A,A)') "sl3dFiles = [indir+sep+rdir+sep+x for x in fileList 
 WRITE(LU_PARAVIEW,'(A)') "bndfFiles = [indir+sep+rdir+sep+chid+'_BNDF.vtkhdf']"
 WRITE(LU_PARAVIEW,'(A,A)') "partFiles = [indir+sep+rdir+sep+x for x in fileList ",&
                                "if ('_PART_' in x) and ('.vtkhdf' in x)]"
-!WRITE(LU_PARAVIEW,'(A)') "bndfFiles = sorted(glob.glob(namespace+'_BNDF_*.pvtu'))"
-!WRITE(LU_PARAVIEW,'(A)') "sm3dFiles = sorted(glob.glob(namespace+'_SM3D_*.pvtu'))"
-!WRITE(LU_PARAVIEW,'(A)') "sl2dxFiles = sorted(glob.glob(namespace+'_X_*.pvtu'))"
-!WRITE(LU_PARAVIEW,'(A)') "sl2dyFiles = sorted(glob.glob(namespace+'_Y_*.pvtu'))"
-!WRITE(LU_PARAVIEW,'(A)') "sl2dzFiles = sorted(glob.glob(namespace+'_Z_*.pvtu'))"
-!WRITE(LU_PARAVIEW,'(A)') "sl3dFiles = sorted(glob.glob(namespace+'_SL3D_*.pvtu'))"
-!WRITE(LU_PARAVIEW,'(A)') "partFiles = sorted(glob.glob(namespace+'_PART_*.pvtp'))"
 
 WRITE(LU_PARAVIEW,'(A)') "# Add boundary data"
 WRITE(LU_PARAVIEW,'(A)') "if len(bndfFiles) > 0:"
@@ -4462,10 +1984,6 @@ WRITE(LU_PARAVIEW,'(A)') "    if remoteConnection:"
 WRITE(LU_PARAVIEW,'(A,A)') "        BoundaryData = VTKHDFReader(",&
                                         "registrationName='Boundary', FileName=bndfFiles)"
 WRITE(LU_PARAVIEW,'(A)') "    else:"
-!WRITE(LU_PARAVIEW,'(A)') "        bndfFiles = [rdir + x.split(sep)[-1] for x in bndfFiles]"
-!WRITE(LU_PARAVIEW,'(A)') "        times = parseTimes(bndfFiles, '.vtkhdf')"
-!WRITE(LU_PARAVIEW,'(A)') "        outname = indir+sep+'bndf.vtkhdf.series'"
-!WRITE(LU_PARAVIEW,'(A)') "        writeSeries(bndfFiles, times, outname)"
 WRITE(LU_PARAVIEW,'(A,A)') "        BoundaryData = VTKHDFReader(",&
                                         "registrationName='Boundary', FileName=bndfFiles)"
 WRITE(LU_PARAVIEW,'(A)') "# Add smoke 3d data"
@@ -4474,12 +1992,6 @@ WRITE(LU_PARAVIEW,'(A)') "    if remoteConnection:"
 WRITE(LU_PARAVIEW,'(A,A)') "        sm3dData = VTKHDFReader(",&
                                      "registrationName='Raw Smoke 3D', FileName=sm3dFiles)"
 WRITE(LU_PARAVIEW,'(A)') "    else:"
-!WRITE(LU_PARAVIEW,'(A)') "        sm3dFiles = [rdir + x.split(sep)[-1] for x in sm3dFiles]"
-!WRITE(LU_PARAVIEW,'(A)') "        times = parseTimes(sm3dFiles, '.vtkhdf')"
-!WRITE(LU_PARAVIEW,'(A)') "        outname = indir+sep+'sm3d.vtkhdf.series'"
-!WRITE(LU_PARAVIEW,'(A)') "        writeSeries(sm3dFiles, times, outname)"
-!WRITE(LU_PARAVIEW,'(A,A)') "        sm3dData = VTKHDFReader(",&
-!                                     "registrationName='Raw Smoke 3D', FileName=[outname])"
 WRITE(LU_PARAVIEW,'(A,A)') "        sm3dData = VTKHDFReader(",&
                                      "registrationName='Raw Smoke 3D', FileName=sm3dFiles)"
 WRITE(LU_PARAVIEW,'(A)') "    smokeName = None"
@@ -4495,10 +2007,6 @@ WRITE(LU_PARAVIEW,'(A)') "    if remoteConnection:"
 WRITE(LU_PARAVIEW,'(A,A)') "        sl3dData = VTKHDFReader(",&
                                         "registrationName='Raw 3D Slice', FileName=sl3dFiles)"
 WRITE(LU_PARAVIEW,'(A)') "    else:"
-!WRITE(LU_PARAVIEW,'(A)') "        sl3dFiles = [rdir + x.split(sep)[-1] for x in sl3dFiles]"
-!WRITE(LU_PARAVIEW,'(A)') "        times = parseTimes(sl3dFiles, '.vtkhdf')"
-!WRITE(LU_PARAVIEW,'(A)') "        outname = indir+sep+'sl3d.vtkhdf.series'"
-!WRITE(LU_PARAVIEW,'(A)') "        writeSeries(sl3dFiles, times, outname)"
 WRITE(LU_PARAVIEW,'(A,A)') "        sl3dData = VTKHDFReader(",&
                                      "registrationName='Raw 3D Slice', FileName=sl3dFiles)"
 WRITE(LU_PARAVIEW,'(A,A)') "    sl3dImage = ResampleToImage(",&
@@ -4508,7 +2016,6 @@ WRITE(LU_PARAVIEW,'(A,A)') "    sl3dSlice = Slice(",&
 WRITE(LU_PARAVIEW,'(A)') "    sl3dSlice.SliceType = 'Plane'"
 WRITE(LU_PARAVIEW,'(A)') "    sl3dSlice.HyperTreeGridSlicer = 'Plane'"
 WRITE(LU_PARAVIEW,'(A)') "    sl3dSlice.SliceOffsetValues = [0.0]"
-!WRITE(LU_PARAVIEW,'(A)') "    sl3dSlice.PointMergeMethod = 'Uniform Binning'"
 WRITE(LU_PARAVIEW,'(A)') "    sl3dSlice.SliceType.Origin = CenterOfRotation"
 WRITE(LU_PARAVIEW,'(A)') "    sl3dSlice.HyperTreeGridSlicer.Origin = CenterOfRotation"
 
@@ -4530,15 +2037,12 @@ WRITE(LU_PARAVIEW,'(A,A)') "                sl2dData = VTKHDFReader(",&
 WRITE(LU_PARAVIEW,'(A)') "            else:"
 WRITE(LU_PARAVIEW,'(A,A)') "                slcf_files = sorted([indir+sep+rdir + x.split(sep)[-1] for x,y in ",&
                                                 "zip(sl2dFiles, slcfTypes) if y == slcfType])"
-!WRITE(LU_PARAVIEW,'(A)') "                times = parseTimes(slcf_files, '.vtkhdf')"
-!WRITE(LU_PARAVIEW,'(A)') "                outname = indir+sep+'sl2d-'+slcfType.replace(' ','-')+'.vtkhdf.series'"
-!WRITE(LU_PARAVIEW,'(A)') "                writeSeries(slcf_files, times, outname)"
 WRITE(LU_PARAVIEW,'(A,A)') "                sl2dData = VTKHDFReader(",&
                                                 "registrationName='%s=%0.4f'%(axis_name,axis), FileName=slcf_files)"
 WRITE(LU_PARAVIEW,'(A)') "# Add particle data"
-! Every particle of a class is drawn in the class's colour, which the writer no longer
-! repeats per point per output time, so name the colours here.  The file also carries
-! its own in VTKHDF/FieldData/COLOR.
+! Every particle of a class is drawn in the class's colour, which is not stored per point,
+! so name the colours here.  Each particle file also carries its class's colour in the
+! COLOR attribute of its VTKHDF group.
 
 WRITE(LU_PARAVIEW,'(A)') "partColors = {}"
 DO N=1,N_LAGRANGIAN_CLASSES
@@ -4591,7 +2095,6 @@ WRITE(LU_PARAVIEW,'(A)') "        fireImageDisplay.SelectNormalArray = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "        fireImageDisplay.SelectTangentArray = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "        fireImageDisplay.OSPRayScaleArray = fireName"
 WRITE(LU_PARAVIEW,'(A)') "        fireImageDisplay.OSPRayScaleFunction = piecewisefunction"
-!WRITE(LU_PARAVIEW,'(A)') "        fireImageDisplay.Assembly = ''"
 WRITE(LU_PARAVIEW,'(A)') "        fireImageDisplay.SelectOrientationVectors = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "        fireImageDisplay.ScaleFactor = 3.0"
 WRITE(LU_PARAVIEW,'(A)') "        fireImageDisplay.SelectScaleArray = fireName"
@@ -4640,10 +2143,10 @@ WRITE(LU_PARAVIEW,'(A)') "        sOOTDENSITYLUT.ScalarRangeInitialized = 1.0"
 WRITE(LU_PARAVIEW,'(A)') "        # get opacity transfer function/opacity map for 'SOOTDENSITY'"
 WRITE(LU_PARAVIEW,'(A)') "        sOOTDENSITYPWF = GetOpacityTransferFunction(smokeName)"
 
-! The soot opacity used to reach 0.25 at a scaled soot density of 1 out of 254, so a
-! third of a typical domain was a quarter opaque and the flame inside it never showed.
 ! ParaView draws the fire and smoke as two volumes and cannot interleave their samples,
-! so the smoke has to stay thin enough to see through.  The unit distances scale with
+! so the smoke has to stay thin enough to see the flame through.  An opacity that reaches
+! 0.25 at a scaled soot density of 1 out of 254 makes a third of a typical domain a quarter
+! opaque and hides the flame inside it.  The unit distances scale with
 ! the domain, otherwise the same input renders differently at different physical sizes.
 
 WRITE(LU_PARAVIEW,'(A)') "        sOOTDENSITYPWF.Points = [0.0, 0.0, 0.5, 0.0, 254.0, 0.3, 0.5, 0.0]"
@@ -4657,7 +2160,6 @@ WRITE(LU_PARAVIEW,'(A)') "        smokeImageDisplay.SelectNormalArray = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "        smokeImageDisplay.SelectTangentArray = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "        smokeImageDisplay.OSPRayScaleArray = smokeName"
 WRITE(LU_PARAVIEW,'(A)') "        smokeImageDisplay.OSPRayScaleFunction = piecewisefunction"
-!WRITE(LU_PARAVIEW,'(A)') "        smokeImageDisplay.Assembly = ''"
 WRITE(LU_PARAVIEW,'(A)') "        smokeImageDisplay.SelectOrientationVectors = 'None'"
 WRITE(LU_PARAVIEW,'(A)') "        smokeImageDisplay.ScaleFactor = 3.0"
 WRITE(LU_PARAVIEW,'(A)') "        smokeImageDisplay.SelectScaleArray = smokeName"
@@ -4701,7 +2203,6 @@ WRITE(LU_PARAVIEW,'(A)') "# initialize the animation scene"
 WRITE(LU_PARAVIEW,'(A)') "animationScene1.ViewModules = renderView1"
 WRITE(LU_PARAVIEW,'(A)') "animationScene1.Cues = timeAnimationCue1"
 WRITE(LU_PARAVIEW,'(A)') "animationScene1.AnimationTime = T_Begin"
-!WRITE(LU_PARAVIEW,'(A)') "animationScene1.EndTime = T_End"
 WRITE(LU_PARAVIEW,'(A)') "animationScene1.PlayMode = 'Snap To TimeSteps'"
 
 WRITE(LU_PARAVIEW,'(A)') "# ----------------------------------------------------------------"
@@ -4717,124 +2218,79 @@ T_USED(7) = T_USED(7) + CURRENT_TIME() - TNOW
 END SUBROUTINE WRITE_PARAVIEW_STATE_FILE
 
 
-
-
-
 #ifdef WITH_HDF5
 
 !------------------------------------------------------------------------------
-! VTKHDF output drivers.  These were previously carried in dump.f90; they live
-! here so that all HDF5-specific output code is in one module.
+! VTKHDF output drivers.  They live here so that all HDF5-specific output code is in one
+! module.
 !------------------------------------------------------------------------------
 
-!> \brief Append one output time to the VTKHDF files
-
+!> \brief Write the VTKHDF mesh outputs that are due at the current time
 !>
-
 !> \param T Current simulation time (s)
-
 !> \param DT Current time step size (s)
-
-!> \param INITIAL_DUMP True on the call that creates the files
-
-!>
-
-!> Called at every time step.  Each output has its own clock, so most calls write
-
-!> nothing; the ones that do write are followed by a flush of just those files.
-
+!> \param INITIAL_DUMP True on the first call, which creates the files
 
 SUBROUTINE DUMP_VTK_MESH_OUTPUTS_SERIES(T,DT,INITIAL_DUMP)
 
 USE COMP_FUNCTIONS, ONLY : CURRENT_TIME
-REAL(EB) :: TNOW
 REAL(EB), INTENT(IN) :: T,DT
 LOGICAL, INTENT(IN) :: INITIAL_DUMP
-LOGICAL :: WROTE_SLCF,WROTE_SM3D,WROTE_BNDF,WROTE_PART
+REAL(EB) :: TNOW
+LOGICAL :: DO_SL3D,DO_SLCF,DO_SM3D,DO_BNDF,DO_PART
 INTEGER :: NM
 
 TNOW = CURRENT_TIME()
-
-! Which files this call writes to, so that only those are flushed at the end of it
-
-WROTE_SLCF = .FALSE. ; WROTE_SM3D = .FALSE. ; WROTE_BNDF = .FALSE. ; WROTE_PART = .FALSE.
 
 IF (INITIAL_DUMP) THEN
    CALL INITIALIZE_SMOKE3D_VTKHDF_SERIES()
    CALL INITIALIZE_SLCF_VTKHDF_SERIES()
    CALL INITIALIZE_BNDF_VTKHDF_SERIES()
    CALL INITIALIZE_VTKHDF_PART()
-   WROTE_SLCF = .TRUE. ; WROTE_SM3D = .TRUE. ; WROTE_BNDF = .TRUE. ; WROTE_PART = .TRUE.
 ENDIF
 
-! VTK 3-D slices
-IF (T>=SL3D_VTK_CLOCK(SL3D_VTK_COUNTER(LOWER_MESH_INDEX))-TWENTY_EPSILON_EB .OR. STOP_STATUS==INSTABILITY_STOP) THEN
+CALL VTK_OUTPUT_DUE(SL3D_VTK_CLOCK,SL3D_VTK_COUNTER,T,.TRUE.,DO_SL3D)
+CALL VTK_OUTPUT_DUE(SLCF_VTK_CLOCK,SLCF_VTK_COUNTER,T,.TRUE.,DO_SLCF)
+CALL VTK_OUTPUT_DUE(SM3D_VTK_CLOCK,SM3D_VTK_COUNTER,T,.TRUE.,DO_SM3D)
+CALL VTK_OUTPUT_DUE(BNDF_VTK_CLOCK,BNDF_VTK_COUNTER,T,.FALSE.,DO_BNDF)
+CALL VTK_OUTPUT_DUE(PART_VTK_CLOCK,PART_VTK_COUNTER,T,.FALSE.,DO_PART)
+DO_SM3D = DO_SM3D .AND. N_SMOKE3D>0
+
+! The 3-D and planar slices share a writer, so the work they have in common is done once when
+! both are due.
+
+IF (DO_SL3D .OR. DO_SLCF) THEN
    IF (.NOT.VTK_KEEPOPEN) CALL OPEN_VTKHDF_SLICE()
-   CALL DUMP_SLCF_VTK(T,DT,0)
-   WROTE_SLCF = .TRUE.
+   CALL DUMP_SLCF_VTK(T,DT,DO_SL3D,DO_SLCF)
    IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_SLICE()
-   DO WHILE(SL3D_VTK_COUNTER(LOWER_MESH_INDEX)<SIZE(SL3D_VTK_CLOCK)-1)
-      SL3D_VTK_COUNTER(LOWER_MESH_INDEX) = SL3D_VTK_COUNTER(LOWER_MESH_INDEX) + 1
-      IF (SL3D_VTK_CLOCK(SL3D_VTK_COUNTER(LOWER_MESH_INDEX))>=T) EXIT
-   ENDDO
 ENDIF
 
-! VTK 2-D slices
-IF (T>=SLCF_VTK_CLOCK(SLCF_VTK_COUNTER(LOWER_MESH_INDEX))-TWENTY_EPSILON_EB .OR. STOP_STATUS==INSTABILITY_STOP) THEN
-   IF (.NOT.VTK_KEEPOPEN) CALL OPEN_VTKHDF_SLICE()
-   CALL DUMP_SLCF_VTK(T,DT,1)
-   WROTE_SLCF = .TRUE.
-   IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_SLICE()
-   DO WHILE(SLCF_VTK_COUNTER(LOWER_MESH_INDEX)<SIZE(SLCF_VTK_CLOCK)-1)
-      SLCF_VTK_COUNTER(LOWER_MESH_INDEX) = SLCF_VTK_COUNTER(LOWER_MESH_INDEX) + 1
-      IF (SLCF_VTK_CLOCK(SLCF_VTK_COUNTER(LOWER_MESH_INDEX))>=T) EXIT
-   ENDDO
+IF (DO_SM3D) THEN
+   IF (.NOT.VTK_KEEPOPEN) CALL OPEN_VTKHDF_SMOKE3D()
+   CALL DUMP_SMOKE3D_VTKHDF(T,DT)
+   IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_SMOKE3D()
 ENDIF
 
-! VTK Smoke 3D slices
-IF (T>=SM3D_VTK_CLOCK(SM3D_VTK_COUNTER(LOWER_MESH_INDEX))-TWENTY_EPSILON_EB .OR. STOP_STATUS==INSTABILITY_STOP) THEN
-   IF (N_SMOKE3D > 0) THEN
-      IF (.NOT.VTK_KEEPOPEN) CALL OPEN_VTKHDF_SMOKE3D()
-      CALL DUMP_SMOKE3D_VTKHDF(T,DT)
-      WROTE_SM3D = .TRUE.
-      IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_SMOKE3D()
-   ENDIF
-   !CALL H5FFLUSH_F(HDF_SM3D_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
-   DO WHILE(SM3D_VTK_COUNTER(LOWER_MESH_INDEX)<SIZE(SM3D_VTK_CLOCK)-1)
-      SM3D_VTK_COUNTER(LOWER_MESH_INDEX) = SM3D_VTK_COUNTER(LOWER_MESH_INDEX) + 1
-      IF (SM3D_VTK_CLOCK(SM3D_VTK_COUNTER(LOWER_MESH_INDEX))>=T) EXIT
-   ENDDO
-ENDIF
-
-! VTK Boundary data
-IF (T>=BNDF_VTK_CLOCK(BNDF_VTK_COUNTER(LOWER_MESH_INDEX))-TWENTY_EPSILON_EB) THEN
+IF (DO_BNDF) THEN
    IF (.NOT.VTK_KEEPOPEN) CALL OPEN_VTKHDF_BNDF()
    CALL DUMP_BNDF_VTKHDF(T,DT)
-   WROTE_BNDF = .TRUE.
    IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_BNDF()
-   DO WHILE(BNDF_VTK_COUNTER(LOWER_MESH_INDEX)<SIZE(BNDF_VTK_CLOCK)-1)
-      BNDF_VTK_COUNTER(LOWER_MESH_INDEX) = BNDF_VTK_COUNTER(LOWER_MESH_INDEX) + 1
-      IF (BNDF_VTK_CLOCK(BNDF_VTK_COUNTER(LOWER_MESH_INDEX))>=T) EXIT
-   ENDDO
 ENDIF
 
-! VTK Particle data
-IF (T>=PART_VTK_CLOCK(PART_VTK_COUNTER(LOWER_MESH_INDEX))-TWENTY_EPSILON_EB) THEN
+IF (DO_PART) THEN
    IF (.NOT.VTK_KEEPOPEN) CALL OPEN_VTKHDF_PART()
    CALL DUMP_PART_VTKHDF(T)
-   WROTE_PART = .TRUE.
    IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_PART()
-   DO WHILE(PART_VTK_COUNTER(LOWER_MESH_INDEX)<SIZE(PART_VTK_CLOCK)-1)
-      PART_VTK_COUNTER(LOWER_MESH_INDEX) = PART_VTK_COUNTER(LOWER_MESH_INDEX) + 1
-      IF (PART_VTK_CLOCK(PART_VTK_COUNTER(LOWER_MESH_INDEX))>=T) EXIT
-   ENDDO
 ENDIF
 
-! Make what has been written so far readable on disk.  Without this a run that is killed
-! leaves files that HDF5 cannot open at all, because with MPI-IO the superblock and the
-! group and object headers are not written until the file is closed.
+! Make what has been written readable on disk.  Without this a run that is killed leaves
+! files that HDF5 cannot open at all, because with MPI-IO the superblock and the group and
+! object headers are not written until the file is closed.  Only the files written by this
+! call are flushed.
 
-IF (VTK_KEEPOPEN .AND. FLUSH_FILE_BUFFERS) CALL FLUSH_VTKHDF(WROTE_SLCF,WROTE_SM3D,WROTE_BNDF,WROTE_PART)
+IF (VTK_KEEPOPEN .AND. FLUSH_FILE_BUFFERS) THEN
+   CALL FLUSH_VTKHDF(INITIAL_DUMP.OR.DO_SL3D.OR.DO_SLCF,INITIAL_DUMP.OR.DO_SM3D,INITIAL_DUMP.OR.DO_BNDF,INITIAL_DUMP.OR.DO_PART)
+ENDIF
 
 ! Spreadsheet data is written here only when the Smokeview path is switched off.
 ! When WRITE_SMV is true, DUMP_MESH_OUTPUTS writes it instead.
@@ -4844,30 +2300,61 @@ IF (.NOT.WRITE_SMV) THEN
       CALL DUMP_MESH_SPREADSHEET_OUTPUTS(T,NM)
    ENDDO
 ENDIF
+
 T_USED(7) = T_USED(7) + CURRENT_TIME() - TNOW
+
 END SUBROUTINE DUMP_VTK_MESH_OUTPUTS_SERIES
 
 
+!> \brief Decide whether an output is due and, if it is, move its clock past the current time
+!>
+!> \param CLOCK Output times
+!> \param COUNTER Index into CLOCK of the next output time, by mesh; LOWER_MESH_INDEX's is used
+!> \param T Current simulation time (s)
+!> \param AT_INSTABILITY Also write the output when the run is stopping on a numerical instability
+!> \param DUE True if the output is to be written now (out)
+
+SUBROUTINE VTK_OUTPUT_DUE(CLOCK,COUNTER,T,AT_INSTABILITY,DUE)
+REAL(EB), ALLOCATABLE, DIMENSION(:), INTENT(IN) :: CLOCK
+INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(INOUT) :: COUNTER
+REAL(EB), INTENT(IN) :: T
+LOGICAL, INTENT(IN) :: AT_INSTABILITY
+LOGICAL, INTENT(OUT) :: DUE
+DUE = T>=CLOCK(COUNTER(LOWER_MESH_INDEX))-TWENTY_EPSILON_EB .OR. (AT_INSTABILITY .AND. STOP_STATUS==INSTABILITY_STOP)
+IF (.NOT.DUE) RETURN
+DO WHILE (COUNTER(LOWER_MESH_INDEX)<SIZE(CLOCK)-1)
+   COUNTER(LOWER_MESH_INDEX) = COUNTER(LOWER_MESH_INDEX) + 1
+   IF (CLOCK(COUNTER(LOWER_MESH_INDEX))>=T) EXIT
+ENDDO
+END SUBROUTINE VTK_OUTPUT_DUE
 
 
+!> \brief Chunk length for a dataset that grows by the same blocks at every output time
+!>
+!> \param COUNTS Length of the block each part adds at every output time
+!>
+!> A compressed chunk that straddles two output times, or two processes' blocks, has to be read
+!> back, merged and compressed again when its second half arrives.  So the chunk is one block
+!> when every non-empty block has the same length and that length is not too small, as for
+!> uniform meshes, and is otherwise a whole output time.
 
-
-
-
-
-
-
+INTEGER FUNCTION VTK_STEP_CHUNK(COUNTS)
+INTEGER, DIMENSION(:), INTENT(IN) :: COUNTS
+INTEGER(HSIZE_T) :: NMAX,NMIN,NSUM
+NMAX = INT(MAXVAL(COUNTS),HSIZE_T)
+NMIN = INT(MINVAL(COUNTS,MASK=COUNTS>0),HSIZE_T)
+NSUM = SUM(INT(COUNTS,HSIZE_T))
+IF (NMIN==NMAX .AND. NMAX>=VTK_CHUNK_MIN) THEN
+   VTK_STEP_CHUNK = INT(MIN(NMAX,VTK_CHUNK_MAX))
+ELSE
+   VTK_STEP_CHUNK = INT(MAX(1_HSIZE_T,MIN(NSUM,VTK_CHUNK_MAX)))
+ENDIF
+END FUNCTION VTK_STEP_CHUNK
 
 
 !> \brief Dump Lagrangian particle data to CHID.prt5
 !>
 !> \param T Current simulation time (s)
-
-
-
-
-
-
 
 SUBROUTINE INITIALIZE_SMOKE3D_VTKHDF_SERIES()
 
@@ -4884,7 +2371,6 @@ END SUBROUTINE INITIALIZE_SMOKE3D_VTKHDF_SERIES
 
 !> \brief Set up the boundary VTKHDF output for the run
 
-
 SUBROUTINE INITIALIZE_BNDF_VTKHDF_SERIES()
 
 CHARACTER(FN_LENGTH) :: FILENAME
@@ -4898,12 +2384,10 @@ END SUBROUTINE INITIALIZE_BNDF_VTKHDF_SERIES
 
 !> \brief Set up the slice VTKHDF output for the run, one file per unique slice plane
 
-
-
 SUBROUTINE INITIALIZE_SLCF_VTKHDF_SERIES()
 
 CHARACTER(FN_LENGTH) :: FILENAME,SLCFNAME
-INTEGER :: IQ,NTSL
+INTEGER :: IQ
 
 ALLOCATE(HDF_SLCF_FILE_ID(MESHES(1)%N_UNIQUE_SLCF))
 ALLOCATE(HDF_SLCF_PLIST_ID(MESHES(1)%N_UNIQUE_SLCF))
@@ -4920,13 +2404,11 @@ ALLOCATE(HDF_SLCF_G1_NCELLS(MESHES(1)%N_UNIQUE_SLCF,NMESHES))
 ALLOCATE(HDF_SLCF_G1_NPOINTS(MESHES(1)%N_UNIQUE_SLCF,NMESHES))
 HDF_SLCF_G1_NCELLS = 0_IB32
 HDF_SLCF_G1_NPOINTS = 0_IB32
-NTSL = 0
 UNIQUE_LOOPF: DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
    SLCFNAME = MESHES(1)%UNIQUE_SLICE_NAMES(IQ)
    WRITE(FILENAME,'(A,A,A,A)') TRIM(VTK_DIR)//TRIM(CHID),'_',&
       TRIM(SLCFNAME),'.vtkhdf'
-   IF (MESHES(1)%UNIQUE_SLCF_AGL(IQ) > 0) NTSL = NTSL + 1
-   CALL INITIALIZE_VTKHDF_SLICE(FILENAME,SLCFNAME,IQ,NTSL)
+   CALL INITIALIZE_VTKHDF_SLICE(FILENAME,SLCFNAME,IQ)
    HDF_SLCF_COUNTER(IQ)=0
 ENDDO UNIQUE_LOOPF
 
@@ -4935,556 +2417,287 @@ IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_SLICE()
 END SUBROUTINE INITIALIZE_SLCF_VTKHDF_SERIES
 
 
-
-
-
 !> \brief Append one output time of Smoke3D data to the VTKHDF file
 !>
 !> \param T Current simulation time (s)
 !> \param DT Current time step size (s)
+!>
+!> The values are scaled to bytes the way Smokeview's .s3d files scale them.
 
 SUBROUTINE DUMP_SMOKE3D_VTKHDF(T,DT)
 
-USE HDF5
-USE ISOSMOKE, ONLY: SMOKE3D_TO_FILE
 REAL(EB), INTENT(IN) :: T,DT
-INTEGER :: NM
-INTEGER  :: I,J,K,N,IFACT,NC,NP,I1=0,J1=0,K1=0,I2,J2,K2,NX,NY,NZ
-REAL(FB) :: DXX
-REAL(EB), POINTER, DIMENSION(:,:,:) :: FF
-REAL(FB), ALLOCATABLE, DIMENSION(:) :: QQ_PACK
+INTEGER :: NM,N,I,J,K,IP,MODE,N_TOTAL,N_LOCAL,N_LOCAL_TOT
+INTEGER(HSIZE_T) :: BASE
+INTEGER, DIMENSION(NMESHES) :: NPOINTS,BLOCK_START
+INTEGER, DIMENSION(UPPER_MESH_INDEX-LOWER_MESH_INDEX+1) :: BLK_START,BLK_COUNT
 INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: QQ_PACK_INT
-INTEGER, ALLOCATABLE, DIMENSION(:) :: WRITE_NM
-INTEGER :: N_LOCAL, N_LOCAL_TOT, IOFF
+REAL(EB), POINTER, DIMENSION(:,:,:) :: FF
+REAL(FB) :: FACTOR,TEMP_MIN
 TYPE(SMOKE3D_TYPE), POINTER :: S3
-REAL(FB) :: FACTOR,VAL_FDS,VAL_SMV,TEMP_MIN
-INTEGER(HID_T) :: DSET_ID       ! Identifiers
-INTEGER     ::   ERROR ! Error flag
-REAL(FB), DIMENSION(1) :: VTK_T
-INTEGER(HSIZE_T) :: BASE_OFFSET
-INTEGER(HSIZE_T), DIMENSION(1) :: CDIM1,DDIM1,MDIM
-INTEGER(IB32), DIMENSION(1) :: INDATA(1)
 
-! Miscellaneous settings
+IF (N_SMOKE3D==0) RETURN
+DRY = .FALSE.
 
-DRY   = .FALSE.
+CALL APPEND_STEP(HDF_SM3D_G5,HDF_SM3D_CRP_LIST,HDF_SM3D_PLIST_ID,HDF_SM3D_COUNTER,T,NMESHES,0_HSIZE_T,0_HSIZE_T)
 
-IF (N_SMOKE3D > 0) THEN
-   !WRITE(FILENAME,'(A,A,A)') "",TRIM(VTK_DIR)//TRIM(CHID),'_SM3D.vtkhdf'
-ELSE
-   RETURN
-ENDIF
-
-ALLOCATE(WRITE_NM(MAX(1,UPPER_MESH_INDEX-LOWER_MESH_INDEX+1)))
-ALLOCATE(QQ_PACK_INT(1024))
-
-CDIM1=(/1_HSIZE_T/)
-DDIM1=(/0_HSIZE_T/)
-MDIM = (/H5S_UNLIMITED_F/)
-! Write time step Information
-CALL PARALLEL_INIT_F32(HDF_SM3D_G5, TRIM("Values"), HDF_SM3D_CRP_LIST, 1, CDIM1, DDIM1,&
-   DSET_ID, HDF_SM3D_PLIST_ID, MDIM) ! Values = Timesteps
-VTK_T = REAL(T,FB)
-CALL APPEND_RANK1_DATASET_F32(DSET_ID,HDF_SM3D_PLIST_ID,VTK_T,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-INDATA=(/0_IB32/)
-CALL PARALLEL_INIT_I32(HDF_SM3D_G5, TRIM("ConnectivityIdOffsets"), HDF_SM3D_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_SM3D_PLIST_ID, MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SM3D_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_SM3D_G5, TRIM("PointOffsets"), HDF_SM3D_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_SM3D_PLIST_ID, MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SM3D_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_SM3D_G5, TRIM("CellOffsets"), HDF_SM3D_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_SM3D_PLIST_ID, MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SM3D_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_SM3D_G5, TRIM("PartOffsets"), HDF_SM3D_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_SM3D_PLIST_ID, MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SM3D_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_SM3D_G5, TRIM("NumberOfParts"), HDF_SM3D_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_SM3D_PLIST_ID, MDIM)
-INDATA=(/NMESHES/)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SM3D_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-HDF_SM3D_COUNTER = HDF_SM3D_COUNTER + 1
-CDIM1=(/1_HSIZE_T/)
-CALL ADD_ATTRIBUTE_INT(HDF_SM3D_G5,CDIM1,"NSteps",HDF_SM3D_COUNTER)
-
-!CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-!CALL TEST_VTKHDF_EXTEND(TRIM("Values"),HDF_SM3D_G5,DSET_ID,HDF_SM3D_PLIST_ID)
-
-! This set of commented code reads in the current time step information
-! and writes it out for debugging purposes
-!CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-!CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE, CDIM2, MDIM2, ERROR)
-!ALLOCATE(DATA(CDIM2(1)))
-!CALL H5DREAD_F(DSET_ID, H5T_IEEE_F32LE, DATA, CDIM2, ERROR)
-!WRITE(*,*) "DATA READ", CDIM2, DATA
-!DEALLOCATE(DATA)
-!CALL H5SCLOSE_F(DATASPACE,ERROR)
-
-!Extend the dataset.
-!VTK_T = REAL(T,FB)
-!CALL APPEND_RANK1_DATASET_F32(DSET_ID,HDF_SM3D_PLIST_ID,VTK_T,1)
-
-! This set of commented code reads in the current time step information
-! and writes it out for debugging purposes
-!CALL H5DGET_SPACE_F(DSET_ID, DATASPACE, ERROR)
-!CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE, CDIM2, MDIM2, ERROR)
-!ALLOCATE(DATA(CDIM2(1)))
-!CALL H5DREAD_F(DSET_ID, H5T_IEEE_F32LE, DATA, CDIM2, ERROR)
-!WRITE(*,*) "DATA WRITE", CDIM2, DATA
-!DEALLOCATE(DATA)
-!CALL H5SCLOSE_F(DATASPACE,ERROR)
-!CALL VTK_DSET_RELEASE(DSET_ID, ERROR)
-
-
-! Write data
+N_TOTAL = 0
+DO NM=1,NMESHES
+   NPOINTS(NM) = HDF_SM3D_NPOINTS(NM)
+   BLOCK_START(NM) = N_TOTAL
+   N_TOTAL = N_TOTAL + NPOINTS(NM)
+ENDDO
+ALLOCATE(QQ_PACK_INT(MAX(1,SUM(NPOINTS(LOWER_MESH_INDEX:UPPER_MESH_INDEX)))))
+TEMP_MIN = REAL(TMPA-TMPM,FB)
 
 DATA_FILE_LOOP: DO N=1,N_SMOKE3D
-   CALL POINT_TO_MESH(LOWER_MESH_INDEX)
+
    S3 => SMOKE3D_FILE(N)
-   !WRITE(*,*) MY_RANK, N, S3%QUANTITY_INDEX
-   IF (S3%QUANTITY_INDEX==0) CYCLE
-   
-   CALL EXTEND_SMOKE3D_VTKHDF(S3%SMOKEVIEW_LABEL(1:30), BASE_OFFSET)
-   !WRITE(*,*) MY_RANK, N, TRIM(S3%SMOKEVIEW_LABEL(1:30)), BASE_OFFSET
-   
-   ! Write point data offsets.
-   CALL PARALLEL_INIT_I32(HDF_SM3D_G7, TRIM(S3%SMOKEVIEW_LABEL(1:30)), HDF_SM3D_CRP_LIST, 1,&
-      CDIM1, DDIM1, DSET_ID, HDF_SM3D_PLIST_ID, MDIM)
-   INDATA=INT((/BASE_OFFSET/),IB32)
-   CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SM3D_PLIST_ID,INDATA,1)
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-   
-   ! Loop over this rank's own meshes only, packing everything into one buffer.  The write
-   ! itself is a single collective call made below, instead of one per mesh in the global
-   ! mesh list on every rank.
+   IF (S3%QUANTITY_INDEX==0) CYCLE DATA_FILE_LOOP
+   SELECT CASE(S3%DISPLAY_TYPE)
+      CASE('GAS')         ; MODE = 1
+      CASE('FIRE')        ; MODE = 2
+      CASE('TEMPERATURE') ; MODE = 3
+      CASE DEFAULT        ; MODE = 0
+   END SELECT
 
    N_LOCAL = 0
    N_LOCAL_TOT = 0
-   ALL_MESH_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+   MESH_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
       CALL POINT_TO_MESH(NM)
-      DXX   = REAL(DX(1),FB)
-      S3 => SMOKE3D_FILE(N)
-      FF   => WORK3
-      ! Current mesh is owned by this rank, and is contained in this mesh, dump real data
-      ! Obtain Smoke3D output at cell centers
+      FF => WORK3
       CALL GET_SMOKE3D_QQ(S3,T,DT,NM,FF,QQ)
-
-      ! Pack the data into a 1-D array and send to the routine that writes the file for Smokeview
-
-      I2 = MESHES(NM)%IBAR
-      J2 = MESHES(NM)%JBAR
-      K2 = MESHES(NM)%KBAR
-      NX = I2 + 1 - I1
-      NY = J2 + 1 - J1
-      NZ = K2 + 1 - K1
-      ALLOCATE(QQ_PACK(MESHES(NM)%NP))
-
-      IFACT = 1
-      DO K=0,KBP1-1
-         DO J=0,JBP1-1
-            DO I=0,IBP1-1
-               QQ_PACK(IFACT) = REAL(QQ(I,J,K,1))
-               IFACT = IFACT + 1
+      FACTOR = -REAL(S3%MASS_EXTINCTION_COEFFICIENT,FB)*REAL(DX(1),FB)
+      IP = N_LOCAL_TOT
+      DO K=0,KBAR
+         DO J=0,JBAR
+            DO I=0,IBAR
+               IP = IP + 1
+               QQ_PACK_INT(IP) = SMOKE3D_BYTE(REAL(QQ(I,J,K,1),FB))
             ENDDO
          ENDDO
       ENDDO
-      NP = MESHES(NM)%NP
-      NC = MESHES(NM)%NC
-
-      IF (N_LOCAL_TOT+NP>SIZE(QQ_PACK_INT)) CALL GROW_QQ_PACK_INT(N_LOCAL_TOT+NP)
-      IOFF = N_LOCAL_TOT
-      IF (S3%DISPLAY_TYPE=='GAS') THEN
-
-         FACTOR=-REAL(S3%MASS_EXTINCTION_COEFFICIENT,FB)*DXX
-         DO I=1,NP
-            VAL_FDS = MAX(0.0_FB,QQ_PACK(I))
-            VAL_SMV = 254*(1.0_FB-EXP(FACTOR*VAL_FDS)) !-127
-            QQ_PACK_INT(IOFF+I) = INT(NINT(VAL_SMV),IB8) !NINT(VAL_SMV)
-         ENDDO
-
-
-      ELSEIF (S3%DISPLAY_TYPE=='FIRE') THEN
-
-         DO I=1,NP
-            VAL_FDS = MIN(HRRPUV_MAX_SMV,MAX(0._FB,QQ_PACK(I)))
-            VAL_SMV = 254*(VAL_FDS/HRRPUV_MAX_SMV) !-127
-            QQ_PACK_INT(IOFF+I) = INT(NINT(VAL_SMV),IB8)
-         ENDDO
-
-      ELSEIF (S3%DISPLAY_TYPE=='TEMPERATURE') THEN
-
-         TEMP_MIN = REAL(TMPA-TMPM,FB)
-         DO I=1,NP
-            VAL_FDS = MIN(TEMP_MAX_SMV,MAX(TEMP_MIN,QQ_PACK(I)))
-            VAL_SMV = 254*((VAL_FDS-TEMP_MIN)/(TEMP_MAX_SMV-TEMP_MIN)) !-127
-            QQ_PACK_INT(IOFF+I) = INT(NINT(VAL_SMV),IB8)
-         ENDDO
-
-      ELSE
-         DO I=1,NP
-            QQ_PACK_INT(IOFF+I) = INT(NINT(QQ_PACK(I)),IB8)
-         ENDDO
-      ENDIF
-      DEALLOCATE(QQ_PACK)
       N_LOCAL = N_LOCAL + 1
-      WRITE_NM(N_LOCAL) = NM
-      N_LOCAL_TOT = N_LOCAL_TOT + NP
-   ENDDO ALL_MESH_LOOP
+      BLK_START(N_LOCAL) = BLOCK_START(NM)
+      BLK_COUNT(N_LOCAL) = NPOINTS(NM)
+      N_LOCAL_TOT = N_LOCAL_TOT + NPOINTS(NM)
+   ENDDO MESH_LOOP
 
-   CALL ADD_DATA_TO_SMOKE3D_VTKHDF_MULTI(S3%SMOKEVIEW_LABEL(1:30),QQ_PACK_INT,&
-      BASE_OFFSET,N_LOCAL,WRITE_NM)
+   CALL APPEND_BLOCKS(HDF_SM3D_G4,TRIM(S3%SMOKEVIEW_LABEL(1:30)),VTK_STEP_CHUNK(NPOINTS),N_TOTAL,N_LOCAL,&
+                      BLK_START,BLK_COUNT,HDF_SM3D_CRP_LIST,HDF_SM3D_PLIST_ID,BASE,BDATA=QQ_PACK_INT)
+   CALL APPEND_STEP_INDEX(HDF_SM3D_G7,TRIM(S3%SMOKEVIEW_LABEL(1:30)),BASE,HDF_SM3D_CRP_LIST,HDF_SM3D_PLIST_ID)
+
 ENDDO DATA_FILE_LOOP
 
-DEALLOCATE(WRITE_NM)
 DEALLOCATE(QQ_PACK_INT)
 
 CONTAINS
 
-!> \brief Grow the packing buffer, preserving what has already been written into it
+!> \brief Scale one Smoke3D value to the byte Smokeview expects
+!>
+!> \param V Value of the quantity at a grid node
 
-SUBROUTINE GROW_QQ_PACK_INT(NREQ)
-INTEGER, INTENT(IN) :: NREQ
-INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: TMP
-ALLOCATE(TMP(2*NREQ))
-TMP(1:SIZE(QQ_PACK_INT)) = QQ_PACK_INT
-CALL MOVE_ALLOC(TMP,QQ_PACK_INT)
-END SUBROUTINE GROW_QQ_PACK_INT
+INTEGER(IB8) FUNCTION SMOKE3D_BYTE(V)
+REAL(FB), INTENT(IN) :: V
+REAL(FB) :: VAL_SMV
+SELECT CASE(MODE)
+   CASE(1) ; VAL_SMV = 254*(1.0_FB-EXP(FACTOR*MAX(0.0_FB,V)))
+   CASE(2) ; VAL_SMV = 254*(MIN(HRRPUV_MAX_SMV,MAX(0._FB,V))/HRRPUV_MAX_SMV)
+   CASE(3) ; VAL_SMV = 254*((MIN(TEMP_MAX_SMV,MAX(TEMP_MIN,V))-TEMP_MIN)/(TEMP_MAX_SMV-TEMP_MIN))
+   CASE DEFAULT ; VAL_SMV = V
+END SELECT
+SMOKE3D_BYTE = INT(NINT(VAL_SMV),IB8)
+END FUNCTION SMOKE3D_BYTE
 
 END SUBROUTINE DUMP_SMOKE3D_VTKHDF
 
 
-! \brief Write contour slices, Plot3D data, or 3d slices to a file
+!> \brief Map each requested slice to its file and to its index on each mesh of this process
+!>
+!> VTK_SLICE_PLANE(II) is the unique slice plane, and so the file, that entry II of the list of
+!> every requested slice is written to.  It is 0 when an earlier entry already writes the same
+!> quantity on the same plane.  VTK_SLICE_INDEX(II,NM) is the index of the slice in
+!> MESHES(NM)%SLICE, or 0 when the slice misses mesh NM.
+
+SUBROUTINE BUILD_VTK_SLICE_MAPS
+
+INTEGER :: II,JJ,IQ,NM,N
+TYPE (MESH_TYPE), POINTER :: M
+
+ALLOCATE(VTK_SLICE_PLANE(MESHES(1)%N_SLCF_VTK))
+ALLOCATE(VTK_SLICE_INDEX(MESHES(1)%N_SLCF_VTK,LOWER_MESH_INDEX:UPPER_MESH_INDEX))
+VTK_SLICE_PLANE = 0
+VTK_SLICE_INDEX = 0
+
+ALL_SLICE_LOOP: DO II=1,MESHES(1)%N_SLCF_VTK
+   DO JJ=1,II-1
+      IF (TRIM(MESHES(1)%ALL_SLICE_NAMES(JJ))==TRIM(MESHES(1)%ALL_SLICE_NAMES(II)) .AND. &
+          TRIM(MESHES(1)%ALL_SLICE_QUANTITIES(JJ))==TRIM(MESHES(1)%ALL_SLICE_QUANTITIES(II))) CYCLE ALL_SLICE_LOOP
+   ENDDO
+   DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
+      IF (TRIM(MESHES(1)%UNIQUE_SLICE_NAMES(IQ))/=TRIM(MESHES(1)%ALL_SLICE_NAMES(II))) CYCLE
+      VTK_SLICE_PLANE(II) = IQ
+      EXIT
+   ENDDO
+   IF (VTK_SLICE_PLANE(II)==0) CYCLE ALL_SLICE_LOOP
+   MESH_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+      M => MESHES(NM)
+      IF (M%EMPTY_UNIQUE_SLICE(VTK_SLICE_PLANE(II))) CYCLE MESH_LOOP
+      DO N=1,M%N_SLCF
+         IF (TRIM(M%SLICE(N)%SLCF_NAME)/=TRIM(MESHES(1)%ALL_SLICE_NAMES(II))) CYCLE
+         IF (TRIM(M%SLICE(N)%SMOKEVIEW_LABEL)/=TRIM(MESHES(1)%ALL_SLICE_QUANTITIES(II))) CYCLE
+         VTK_SLICE_INDEX(II,NM) = N
+         EXIT
+      ENDDO
+   ENDDO MESH_LOOP
+ENDDO ALL_SLICE_LOOP
+
+END SUBROUTINE BUILD_VTK_SLICE_MAPS
+
+
+!> \brief Append one output time of slice data to the slice VTKHDF files
 !>
 !> \param T Current simulation time (s)
 !> \param DT Current time step size (s)
-!> \param NM Mesh number
-!> \param IFRMT VTK 3D slice (IFRMT=0) VTK 2D slice (IFRMT=1)
+!> \param DO_SL3D Write the 3-D slices
+!> \param DO_SLCF Write the planar slices
+!>
+!> Each unique slice plane has a file of its own, holding every quantity requested on the plane.
+!> The quantities are evaluated with the routines DUMP_SLCF uses, so the two outputs agree.
 
-SUBROUTINE DUMP_SLCF_VTK(T,DT,IFRMT)
+SUBROUTINE DUMP_SLCF_VTK(T,DT,DO_SL3D,DO_SLCF)
 
-USE MEMORY_FUNCTIONS, ONLY: RE_ALLOCATE_STRINGS
-USE GEOMETRY_FUNCTIONS, ONLY: SEARCH_OTHER_MESHES
-USE TRAN, ONLY : GET_IJK
-USE ISOSMOKE, ONLY: SLICE_TO_RLEFILE
-INTEGER :: NM,IFRMT
 REAL(EB), INTENT(IN) :: T,DT
-INTEGER :: I,J,K,I1,I2,J1,J2,K1,K2,IQ,IND,II, &
-           IFACT,JFACT,KFACT,NX,NY,NZ,NTSL,NTSL_LOCAL,SLICEIND
+LOGICAL, INTENT(IN) :: DO_SL3D,DO_SLCF
+INTEGER :: NM,IQ,II,N,SLICEIND,NTSL,I,J,K,IP,NX,NY,NP,N_TOTAL,N_LOCAL,N_LOCAL_TOT
+INTEGER(HSIZE_T) :: BASE
+INTEGER, DIMENSION(NMESHES) :: BLOCK_START
+INTEGER, DIMENSION(UPPER_MESH_INDEX-LOWER_MESH_INDEX+1) :: BLK_START,BLK_COUNT
+LOGICAL, DIMENSION(MESHES(1)%N_UNIQUE_SLCF) :: DUE
+LOGICAL :: CC_INTERP2FACES,NEEDED
 REAL(EB), POINTER, DIMENSION(:,:,:) :: B,S,QUANTITY
-LOGICAL :: VTK3D,SL3D
-LOGICAL :: AGL_TERRAIN_SLICE,CC_CELL_CENTERED,CC_INTERP2FACES
-CHARACTER(200) :: SLCFNAME,QTY
-INTEGER(IB32), DIMENSION(1:NMESHES) :: NCELLS, NPOINTS
-INTEGER(HID_T) :: DSET_ID       ! Identifiers
-INTEGER     ::   ERROR ! Error flag
-REAL(FB), DIMENSION(1) :: VTK_T
-INTEGER(HSIZE_T) :: BASE_OFFSET_PTS, BASE_OFFSET_CELLS
-INTEGER(HSIZE_T), DIMENSION(1) :: CDIM1(1), DDIM1(1), MDIM(1)
-INTEGER(IB32), DIMENSION(1) :: INDATA(1)
-INTEGER, ALLOCATABLE, DIMENSION(:,:,:) :: SLICE_LOOKUP
-INTEGER, ALLOCATABLE, DIMENSION(:) :: WRITE_NM
 REAL(FB), ALLOCATABLE, DIMENSION(:) :: LOCAL_DATA
-INTEGER :: N_LOCAL, N_LOCAL_TOT
+CHARACTER(200) :: QTY
 
-SELECT CASE(IFRMT)
-   CASE(0) ; VTK3D=.TRUE.
-   CASE(1) ; VTK3D=.FALSE.
-END SELECT
+IF (MESHES(1)%N_UNIQUE_SLCF==0) RETURN
+IF (.NOT.ALLOCATED(VTK_SLICE_PLANE)) CALL BUILD_VTK_SLICE_MAPS
 
-! The cell-corner averaging weights (B and S below) depend only on the mesh topology, so
-! build them once per mesh here rather than once per (unique slice, quantity, mesh).  The
-! same goes for the map from a (unique slice, quantity) pair to this mesh's slice index,
-! which used to be a linear string search repeated inside the innermost loop.
+DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
+   IF (MESHES(1)%UNIQUE_SLICE_IS_SL3D(IQ)) THEN
+      DUE(IQ) = DO_SL3D
+   ELSE
+      DUE(IQ) = DO_SLCF
+   ENDIF
+ENDDO
 
-CALL BUILD_SLICE_WEIGHTS_AND_LOOKUP
+! The corner-average weights, and the particle fluxes some quantities need, are the same for
+! every slice on a mesh, so they are built once for each mesh that has a slice to write.
 
-ALLOCATE(WRITE_NM(MAX(1,UPPER_MESH_INDEX-LOWER_MESH_INDEX+1)))
+WEIGHTS_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+   NEEDED = .FALSE.
+   DO II=1,MESHES(1)%N_SLCF_VTK
+      IF (VTK_SLICE_PLANE(II)==0) CYCLE
+      IF (DUE(VTK_SLICE_PLANE(II)) .AND. VTK_SLICE_INDEX(II,NM)>0) NEEDED = .TRUE.
+   ENDDO
+   IF (.NOT.NEEDED) CYCLE WEIGHTS_LOOP
+   CALL POINT_TO_MESH(NM)
+   B => WORK1
+   S => WORK2
+   CALL GET_SLICE_CORNER_WEIGHTS(NM,B,S)
+   IF (SLCF_PARTICLE_FLUX) CALL COMPUTE_PARTICLE_FLUXES
+ENDDO WEIGHTS_LOOP
+
 ALLOCATE(LOCAL_DATA(1024))
 
-! Get time string for filename
+PLANE_LOOP: DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
 
-NTSL = 0
-BASE_OFFSET_PTS=0
-BASE_OFFSET_CELLS=0
-UNIQUE_LOOPF: DO IQ=1,MESHES(1)%N_UNIQUE_SLCF
-   SL3D = MESHES(1)%UNIQUE_SLICE_IS_SL3D(IQ)
-   IF (SL3D.AND..NOT.VTK3D) CYCLE UNIQUE_LOOPF
-   IF (.NOT.SL3D.AND.VTK3D) CYCLE UNIQUE_LOOPF
-   SLCFNAME = MESHES(1)%UNIQUE_SLICE_NAMES(IQ)
-   IF (MESHES(1)%UNIQUE_SLCF_AGL(IQ) > 0) NTSL = NTSL + 1
-   
-   ! Write time step Information
-   DDIM1=1
-   CDIM1=0
-   MDIM = (/H5S_UNLIMITED_F/)
-   INDATA=0
-   CALL PARALLEL_INIT_F32(HDF_SLCF_G5(IQ), TRIM("Values"), HDF_SLCF_CRP_LIST(IQ), 1, DDIM1,CDIM1,&
-      DSET_ID, HDF_SLCF_PLIST_ID(IQ), MDIM) ! Values = Timesteps
-      VTK_T = REAL(T,FB)
-   CALL APPEND_RANK1_DATASET_F32(DSET_ID,HDF_SLCF_PLIST_ID(IQ),VTK_T,1)
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-   
-   ! Write step offsets. Assuming no offsets for meshing at this time.
-   CALL PARALLEL_INIT_I32(HDF_SLCF_G5(IQ), TRIM("ConnectivityIdOffsets"), HDF_SLCF_CRP_LIST(IQ), 1,&
-      DDIM1, CDIM1, DSET_ID, HDF_SLCF_PLIST_ID(IQ), MDIM)
-   CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SLCF_PLIST_ID(IQ),INDATA,1)
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
+   IF (.NOT.DUE(IQ)) CYCLE PLANE_LOOP
 
-   ! Write step offsets. Assuming no offsets for meshing at this time.
-   CALL PARALLEL_INIT_I32(HDF_SLCF_G5(IQ), TRIM("PointOffsets"), HDF_SLCF_CRP_LIST(IQ), 1,&
-      DDIM1, CDIM1, DSET_ID, HDF_SLCF_PLIST_ID(IQ), MDIM)
-   CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SLCF_PLIST_ID(IQ),INDATA,1)
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
+   CALL APPEND_STEP(HDF_SLCF_G5(IQ),HDF_SLCF_CRP_LIST(IQ),HDF_SLCF_PLIST_ID(IQ),HDF_SLCF_COUNTER(IQ),T,NMESHES,&
+                    0_HSIZE_T,0_HSIZE_T)
 
-   ! Write step offsets. Assuming no offsets for meshing at this time.
-   CALL PARALLEL_INIT_I32(HDF_SLCF_G5(IQ), TRIM("CellOffsets"), HDF_SLCF_CRP_LIST(IQ), 1,&
-      DDIM1, CDIM1, DSET_ID, HDF_SLCF_PLIST_ID(IQ), MDIM)
-   CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SLCF_PLIST_ID(IQ),INDATA,1)
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
+   ! Where each mesh's block starts within one output time.  The meshes the plane misses have
+   ! empty blocks.
 
-   ! Write step offsets. Assuming no offsets for meshing at this time.
-   CALL PARALLEL_INIT_I32(HDF_SLCF_G5(IQ), TRIM("PartOffsets"), HDF_SLCF_CRP_LIST(IQ), 1,&
-      DDIM1, CDIM1, DSET_ID, HDF_SLCF_PLIST_ID(IQ), MDIM)
-   CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SLCF_PLIST_ID(IQ),INDATA,1)
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
+   N_TOTAL = 0
+   DO NM=1,NMESHES
+      BLOCK_START(NM) = N_TOTAL
+      N_TOTAL = N_TOTAL + HDF_SLCF_G1_NPOINTS(IQ,NM)
+   ENDDO
 
-   ! Write step offsets. Assuming no offsets for meshing at this time.
-   INDATA=(/NMESHES/)
-   CALL PARALLEL_INIT_I32(HDF_SLCF_G5(IQ), TRIM("NumberOfParts"), HDF_SLCF_CRP_LIST(IQ), 1,&
-      DDIM1, CDIM1, DSET_ID, HDF_SLCF_PLIST_ID(IQ), MDIM)
-   CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SLCF_PLIST_ID(IQ),INDATA,1)
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
+   QUANTITY_LOOP: DO II=1,MESHES(1)%N_SLCF_VTK
 
-   HDF_SLCF_COUNTER(IQ) = HDF_SLCF_COUNTER(IQ) + 1
-   CALL ADD_ATTRIBUTE_INT(HDF_SLCF_G5(IQ),DDIM1,"NSteps",HDF_SLCF_COUNTER(IQ))
-   
-   !CYCLE UNIQUE_LOOPF
-   
-   ALL_SLCF_LOOP: DO II=1,MESHES(1)%N_SLCF_VTK
-      ! If this slice is not part of this unique location, cycle
-      !SL => SLICE(II)
-      !IF (TRIM(SL%SLCF_NAME)/=TRIM(SLCFNAME)) CYCLE ALL_SLCF_LOOP
-      IF(TRIM(MESHES(1)%ALL_SLICE_NAMES(II))/=TRIM(MESHES(1)%UNIQUE_SLICE_NAMES(IQ))) CYCLE ALL_SLCF_LOOP
+      IF (VTK_SLICE_PLANE(II)/=IQ) CYCLE QUANTITY_LOOP
       QTY = MESHES(1)%ALL_SLICE_QUANTITIES(II)
-      
-      CALL EXTEND_SLICE_VTKHDF(QTY, IQ, BASE_OFFSET_PTS,NCELLS,NPOINTS)
-      !WRITE(*,*) MY_RANK, TRIM(MESHES(1)%ALL_SLICE_NAMES(II)), TRIM(QTY), BASE_OFFSET_PTS, NCELLS, NPOINTS
-      
-      ! Write point data offsets.
-      CALL PARALLEL_INIT_I32(HDF_SLCF_G7(IQ), TRIM(QTY), HDF_SLCF_CRP_LIST(IQ), 1,&
-         DDIM1, CDIM1, DSET_ID, HDF_SLCF_PLIST_ID(IQ), MDIM)
-      INDATA = INT((/BASE_OFFSET_PTS/),IB32)
-      CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_SLCF_PLIST_ID(IQ),INDATA,1)
-      CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-      
-      ! Gather this rank's contribution for all of the meshes it owns, then hand it to a
-      ! single collective write.  The previous version opened the dataset and issued a
-      ! collective write once per mesh in the global mesh list, on every rank, which made
-      ! the cost of a slice dump grow with NMESHES on every rank.
 
       N_LOCAL = 0
       N_LOCAL_TOT = 0
-      LOCAL_MESH_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+      MESH_LOOP: DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
 
-         IF (MESHES(NM)%EMPTY_UNIQUE_SLICE(IQ)) CYCLE LOCAL_MESH_LOOP
+         SLICEIND = VTK_SLICE_INDEX(II,NM)
+         NP = HDF_SLCF_G1_NPOINTS(IQ,NM)
+         IF (SLICEIND==0 .OR. NP<=0) CYCLE MESH_LOOP
+
          CALL POINT_TO_MESH(NM)
-         
-         ! Current mesh is owned by this rank, and is contained in this mesh, dump real data
-         ! B and S (the cell-corner averaging weights) were built once per mesh above.
-
          B => WORK1
          S => WORK2
-
-         ! If sprinkler diagnostic on, pre-compute various PARTICLE flux output
-
-         IF (SLCF_PARTICLE_FLUX) CALL COMPUTE_PARTICLE_FLUXES ! TODO Not sure what we need for VTK here
-
-         ! Determine slice or Plot3D indicies
-
-         QUANTITY=>WORK7
-         
-         SLICEIND = SLICE_LOOKUP(IQ,II,NM)
-         ! If this slice and quantity combo is not present in this mesh, contribute nothing
-         IF (SLICEIND < 0) CYCLE LOCAL_MESH_LOOP
-         
-         ! Pack data for parallel write
+         QUANTITY => WORK7
          SL => SLICE(SLICEIND)
-         DRY  = SL%DRY   ! GAS_PHASE_OUTPUT reads this, as it does in DUMP_SLCF
-         IND  = SL%INDEX
-         I1  = SL%I1
-         I2  = SL%I2
-         J1  = SL%J1
-         J2  = SL%J2
-         K1  = SL%K1
-         K2  = SL%K2
-         AGL_TERRAIN_SLICE = SL%TERRAIN_SLICE
-         CC_CELL_CENTERED  = SL%CELL_CENTERED
-         CC_INTERP2FACES   = .FALSE.
-         IF (.NOT.CC_CELL_CENTERED .AND. TRIM(SL%SLICETYPE)/='STRUCTURED') CC_INTERP2FACES = .TRUE.
+         DRY = SL%DRY   ! GAS_PHASE_OUTPUT reads this, as it does in DUMP_SLCF
+         CC_INTERP2FACES = .NOT.SL%CELL_CENTERED .AND. TRIM(SL%SLICETYPE)/='STRUCTURED'
 
-         ! Evaluate the quantity and average it onto the slice nodes, faces or edges.  This
-         ! is the same routine DUMP_SLCF uses, so the .sf and .vtkhdf values agree.
+         ! Terrain slices are numbered in the order they appear in the mesh's slice list
 
-         NTSL_LOCAL = NTSL - 1
-         CALL GET_SLICE_QUANTITY(T,DT,NM,IND,I1,I2,J1,J2,K1,K2,SL%Y_INDEX,SL%Z_INDEX,SL%PART_INDEX,SL%VELO_INDEX,0,&
-                                 SL%REAC_INDEX,AGL_TERRAIN_SLICE,CC_CELL_CENTERED,CC_INTERP2FACES,NTSL_LOCAL,&
-                                 B,S,QUANTITY,QQ,1)
+         NTSL = 0
+         DO N=1,SLICEIND-1
+            IF (SLICE(N)%TERRAIN_SLICE) NTSL = NTSL + 1
+         ENDDO
 
-         NX = I2 + 1 - I1
-         NY = J2 + 1 - J1
-         NZ = K2 + 1 - K1
+         CALL GET_SLICE_QUANTITY(T,DT,NM,SL%INDEX,SL%I1,SL%I2,SL%J1,SL%J2,SL%K1,SL%K2,SL%Y_INDEX,SL%Z_INDEX,&
+                                 SL%PART_INDEX,SL%VELO_INDEX,0,SL%REAC_INDEX,SL%TERRAIN_SLICE,SL%CELL_CENTERED,&
+                                 CC_INTERP2FACES,NTSL,B,S,QUANTITY,QQ,1)
 
-         IF (NPOINTS(NM)<=0) CYCLE LOCAL_MESH_LOOP
-
-         IF (N_LOCAL_TOT+NPOINTS(NM)>SIZE(LOCAL_DATA)) CALL GROW_LOCAL_DATA(N_LOCAL_TOT+NPOINTS(NM))
-         LOCAL_DATA(N_LOCAL_TOT+1:N_LOCAL_TOT+NPOINTS(NM)) = 0._FB
-         DO K = K1, K2
-            KFACT = (K-K1)*NY*NX
-            DO J = J1, J2
-               JFACT = (J-J1)*NX
-               DO I = I1, I2
-                  IFACT = (I-I1)
-                  IF (1+IFACT+JFACT+KFACT>NPOINTS(NM)) CYCLE
-                  LOCAL_DATA(N_LOCAL_TOT+1+IFACT+JFACT+KFACT) = QQ(I,J,K,1)
+         IF (N_LOCAL_TOT+NP>SIZE(LOCAL_DATA)) CALL GROW_LOCAL_DATA(N_LOCAL_TOT+NP)
+         LOCAL_DATA(N_LOCAL_TOT+1:N_LOCAL_TOT+NP) = 0._FB
+         NX = SL%I2 + 1 - SL%I1
+         NY = SL%J2 + 1 - SL%J1
+         DO K=SL%K1,SL%K2
+            DO J=SL%J1,SL%J2
+               DO I=SL%I1,SL%I2
+                  IP = 1 + (I-SL%I1) + (J-SL%J1)*NX + (K-SL%K1)*NX*NY
+                  IF (IP<=NP) LOCAL_DATA(N_LOCAL_TOT+IP) = QQ(I,J,K,1)
                ENDDO
             ENDDO
          ENDDO
+
          N_LOCAL = N_LOCAL + 1
-         WRITE_NM(N_LOCAL) = NM
-         N_LOCAL_TOT = N_LOCAL_TOT + NPOINTS(NM)
+         BLK_START(N_LOCAL) = BLOCK_START(NM)
+         BLK_COUNT(N_LOCAL) = NP
+         N_LOCAL_TOT = N_LOCAL_TOT + NP
 
-      ENDDO LOCAL_MESH_LOOP
+      ENDDO MESH_LOOP
 
-      CALL WRITE_VTKHDF_SLICE_DATA_MULTI(TRIM(QTY),HDF_SLCF_G4(IQ),HDF_SLCF_CRP_LIST(IQ),&
-         HDF_SLCF_PLIST_ID(IQ),NPOINTS,BASE_OFFSET_PTS,N_LOCAL,WRITE_NM,LOCAL_DATA)
-      ! Write fake data in processes that have less meshes than max process
-      !ALLOCATE(QQ_PACK(0))
-      !N_WRITTEN = MESHES_PER_PROCESS(MY_RANK)
-      !DO NM=1,MAXVAL(MESHES_PER_PROCESS)
-      !   IF (N_WRITTEN < MAXVAL(MESHES_PER_PROCESS)) THEN
-      !      !WRITE(*,*) "LINE1", QTY, NM, NCELLS
-      !      !WRITE(*,*) "LINE2", NPOINTS
-      !      !WRITE(*,*) "LINE3", BASE_OFFSET_PTS
-      !      
-      !      !CALL WRITE_VTKHDF_SLICE_DATA_FILE_NOOPEN(QTY,NM,NCELLS,NPOINTS,QQ_PACK,&
-      !      !   HDF_SLCF_PLIST_ID(IQ),HDF_SLCF_CRP_LIST(IQ),HDF_SLCF_G4(IQ),BASE_OFFSET_PTS,.TRUE.)
-      !      N_WRITTEN = N_WRITTEN + 1
-      !   ENDIF
-      !ENDDO
-      !DEALLOCATE(QQ_PACK)
-      ! Close VTKHDF interface
-      !IF (.NOT.VTK_KEEPOPEN) THEN CALL CLOSE_VTKHDF(FILE_ID, GROUP_ID1,GROUP_ID2,GROUP_ID3,GROUP_ID4)
-   ENDDO ALL_SLCF_LOOP
-   
-ENDDO UNIQUE_LOOPF
+      CALL APPEND_BLOCKS(HDF_SLCF_G4(IQ),TRIM(QTY),VTK_STEP_CHUNK(HDF_SLCF_G1_NPOINTS(IQ,:)),N_TOTAL,N_LOCAL,&
+                         BLK_START,BLK_COUNT,HDF_SLCF_CRP_LIST(IQ),HDF_SLCF_PLIST_ID(IQ),BASE,FDATA=LOCAL_DATA)
+      CALL APPEND_STEP_INDEX(HDF_SLCF_G7(IQ),TRIM(QTY),BASE,HDF_SLCF_CRP_LIST(IQ),HDF_SLCF_PLIST_ID(IQ))
 
-IF (ALLOCATED(SLICE_LOOKUP)) DEALLOCATE(SLICE_LOOKUP)
-IF (ALLOCATED(WRITE_NM))     DEALLOCATE(WRITE_NM)
-IF (ALLOCATED(LOCAL_DATA))   DEALLOCATE(LOCAL_DATA)
+   ENDDO QUANTITY_LOOP
+
+ENDDO PLANE_LOOP
+
+DEALLOCATE(LOCAL_DATA)
 
 CONTAINS
 
 !> \brief Grow the packing buffer, preserving what has already been written into it
 
-SUBROUTINE GROW_LOCAL_DATA(N)
-INTEGER, INTENT(IN) :: N
+SUBROUTINE GROW_LOCAL_DATA(NREQ)
+INTEGER, INTENT(IN) :: NREQ
 REAL(FB), ALLOCATABLE, DIMENSION(:) :: TMP
-ALLOCATE(TMP(2*N))
+ALLOCATE(TMP(2*NREQ))
 TMP(1:SIZE(LOCAL_DATA)) = LOCAL_DATA
 CALL MOVE_ALLOC(TMP,LOCAL_DATA)
 END SUBROUTINE GROW_LOCAL_DATA
-
-
-!> \brief Build the per-mesh cell-corner averaging weights and the slice index map
-!>
-!> B is 1 in every cell that takes part in the 8-cell corner average and 0 otherwise; S
-!> is the reciprocal of the sum of the eight B values meeting at a corner.  Both depend
-!> only on mesh topology, so they are built once per mesh per dump instead of once per
-!> (unique slice, quantity, mesh) as before.  SLICE_LOOKUP replaces the linear string
-!> search that used to run in the innermost loop.
-
-SUBROUTINE BUILD_SLICE_WEIGHTS_AND_LOOKUP
-
-INTEGER :: NML,ICL,IL,JL,KL,IQL,IIL,SIQL,NOML,IIOL,JJOL,KKOL,ICOL
-REAL(EB) :: BSUML
-REAL(EB), POINTER, DIMENSION(:,:,:) :: BL,SL_W
-TYPE (MESH_TYPE), POINTER :: M2L
-
-ALLOCATE(SLICE_LOOKUP(MAX(1,MESHES(1)%N_UNIQUE_SLCF),MAX(1,MESHES(1)%N_SLCF_VTK),&
-                      LOWER_MESH_INDEX:UPPER_MESH_INDEX))
-SLICE_LOOKUP = -1
-
-MESH_SETUP_LOOP: DO NML=LOWER_MESH_INDEX,UPPER_MESH_INDEX
-
-   CALL POINT_TO_MESH(NML)
-
-   BL => WORK1
-   BL = 1._EB
-
-   DO ICL=1,CELL_COUNT(NML)
-      IF (CELL(ICL)%SOLID) BL(CELL(ICL)%I,CELL(ICL)%J,CELL(ICL)%K) = 0._EB
-      IF (CELL(ICL)%EXTERIOR) THEN
-         IF (CELL(ICL)%EXTERIOR_EDGE) THEN
-            BL(CELL(ICL)%I,CELL(ICL)%J,CELL(ICL)%K) = 0._EB
-         ELSE
-            CALL SEARCH_OTHER_MESHES(XC(CELL(ICL)%I),YC(CELL(ICL)%J),ZC(CELL(ICL)%K),NOML,IIOL,JJOL,KKOL)
-            IF (NOML==0) THEN
-               BL(CELL(ICL)%I,CELL(ICL)%J,CELL(ICL)%K) = 0._EB
-            ELSE
-               M2L => MESHES(NOML)
-               ICOL = M2L%CELL_INDEX(IIOL,JJOL,KKOL)
-               IF (M2L%CELL(ICOL)%SOLID) BL(CELL(ICL)%I,CELL(ICL)%J,CELL(ICL)%K) = 0._EB
-            ENDIF
-         ENDIF
-      ENDIF
-   ENDDO
-
-   SL_W => WORK2
-   SL_W = 0._EB
-
-   DO KL=0,KBAR
-      DO JL=0,JBAR
-         DO IL=0,IBAR
-            BSUML = BL(IL,JL,KL)+BL(IL+1,JL+1,KL+1)+BL(IL+1,JL,KL)+BL(IL,JL+1,KL)+ &
-                    BL(IL,JL,KL+1)+BL(IL+1,JL+1,KL)+BL(IL+1,JL,KL+1)+BL(IL,JL+1,KL+1)
-            IF (BSUML>0._EB) SL_W(IL,JL,KL) = 1._EB/BSUML
-         ENDDO
-      ENDDO
-   ENDDO
-
-   DO IQL=1,MESHES(1)%N_UNIQUE_SLCF
-      DO IIL=1,MESHES(1)%N_SLCF_VTK
-         IF (TRIM(MESHES(1)%ALL_SLICE_NAMES(IIL))/=TRIM(MESHES(1)%UNIQUE_SLICE_NAMES(IQL))) CYCLE
-         DO SIQL=1,MESHES(1)%N_SLCF_VTK
-            IF (TRIM(MESHES(NML)%SLICE(SIQL)%SLCF_NAME)/=TRIM(MESHES(1)%UNIQUE_SLICE_NAMES(IQL))) CYCLE
-            IF (TRIM(MESHES(NML)%SLICE(SIQL)%SMOKEVIEW_LABEL(1:30))/= &
-                TRIM(MESHES(1)%ALL_SLICE_QUANTITIES(IIL))) CYCLE
-            SLICE_LOOKUP(IQL,IIL,NML) = SIQL
-            EXIT
-         ENDDO
-      ENDDO
-   ENDDO
-
-ENDDO MESH_SETUP_LOOP
-
-END SUBROUTINE BUILD_SLICE_WEIGHTS_AND_LOOKUP
 
 END SUBROUTINE DUMP_SLCF_VTK
 
@@ -5494,13 +2707,12 @@ END SUBROUTINE DUMP_SLCF_VTK
 !> \param DT Current time step size (s)
 
 SUBROUTINE DUMP_BNDF_VTKHDF(T,DT)
-INTEGER(HID_T) :: DSET_ID    ! Dataset identifiers
 REAL(EB), INTENT(IN) :: T,DT
 INTEGER :: NF,IND,IC,IW,IP,NC,I1,I2,J1,J2,K1,K2
 INTEGER :: IFACT,NFACES_CUTCELLS,NVERTS_CUTCELLS,NVERTS,NFACES
 INTEGER :: NM
 TYPE(PATCH_TYPE), POINTER :: PA
-INTEGER :: NMNM, NM1, NM2, ERROR, PA_NCELLS, PA_NPOINTS
+INTEGER :: NMNM, NM1, NM2, PA_NCELLS, PA_NPOINTS
 INTEGER(IB32), DIMENSION(1:2*NMESHES) :: NCELLS, NPOINTS
 INTEGER, DIMENSION(1:NMESHES) :: NCELLS_OFFSET, NPOINTS_OFFSET
 INTEGER :: NCELLS_ACCUM, NCELLS_START
@@ -5508,78 +2720,11 @@ INTEGER :: NPOINTS_ACCUM, NPOINTS_START
 INTEGER :: N_BLK, N_BLK_TOT
 INTEGER, ALLOCATABLE, DIMENSION(:) :: LOCATIONS, BLK_START, BLK_COUNT
 REAL(FB), ALLOCATABLE, DIMENSION(:) :: QQ_PACK, ALL_DATA, BLK_DATA
-INTEGER(HSIZE_T), DIMENSION(1) :: CDIM1(1), DDIM1(1), MDIM(1) !, CDIM2(2), DDIM2(2)
-REAL(FB), DIMENSION(1) :: VTK_T
-INTEGER(HSIZE_T) :: BASE_OFFSET_CELLS, BASE_OFFSET_PTS
-INTEGER(IB32), DIMENSION(1) :: INDATA(1)
+INTEGER(HSIZE_T) :: BASE
 
 ALLOCATE(BLK_START(64)) ; ALLOCATE(BLK_COUNT(64)) ; ALLOCATE(BLK_DATA(1024))
 
-CDIM1=1
-DDIM1=0
-MDIM = (/H5S_UNLIMITED_F/)
-INDATA=(/0_IB32/)
-! Write time step Information
-CALL PARALLEL_INIT_F32(HDF_BNDF_G5, TRIM("Values"), HDF_BNDF_CRP_LIST, 1, CDIM1, DDIM1,&
-   DSET_ID, HDF_BNDF_PLIST_ID, MDIM) ! Values = Timesteps
-VTK_T = REAL(T,FB)
-CALL APPEND_RANK1_DATASET_F32(DSET_ID,HDF_BNDF_PLIST_ID,VTK_T,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_BNDF_G5, TRIM("ConnectivityIdOffsets"), HDF_BNDF_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_BNDF_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_BNDF_G5, TRIM("PointOffsets"), HDF_BNDF_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_BNDF_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_BNDF_G5, TRIM("CellOffsets"), HDF_BNDF_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_BNDF_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_BNDF_G5, TRIM("PartOffsets"), HDF_BNDF_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_BNDF_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-! Write step offsets. Assuming no offsets for meshing at this time.
-CALL PARALLEL_INIT_I32(HDF_BNDF_G5, TRIM("NumberOfParts"), HDF_BNDF_CRP_LIST, 1,&
-   CDIM1, DDIM1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM)
-INDATA=(/2*NMESHES/)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_BNDF_PLIST_ID,INDATA,1)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-HDF_BNDF_COUNTER = HDF_BNDF_COUNTER + 1
-CDIM1=1
-CALL ADD_ATTRIBUTE_INT(HDF_BNDF_G5,CDIM1,"NSteps",HDF_BNDF_COUNTER)
-
-! Extend bndf datasize
-CALL EXTEND_BNDF_VTKHDF(BASE_OFFSET_CELLS, BASE_OFFSET_PTS)
-
-! Write point and cell data offsets.
-DO NF=1,N_BNDF
-   BF => BOUNDARY_FILE(NF)
-   IF (BF%CELL_CENTERED) THEN
-      CALL PARALLEL_INIT_I32(HDF_BNDF_G6, TRIM(BF%SMOKEVIEW_LABEL(1:30)), HDF_BNDF_CRP_LIST, 1,&
-         CDIM1, DDIM1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM)
-      INDATA=INT((/BASE_OFFSET_CELLS/),IB32)
-      CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_BNDF_PLIST_ID,INDATA,1)
-   ELSE
-      CALL PARALLEL_INIT_I32(HDF_BNDF_G7, TRIM(BF%SMOKEVIEW_LABEL(1:30)), HDF_BNDF_CRP_LIST, 1,&
-         CDIM1, DDIM1, DSET_ID, HDF_BNDF_PLIST_ID, MDIM)
-      INDATA=INT((/BASE_OFFSET_PTS/),IB32)
-      CALL APPEND_RANK1_DATASET_I32(DSET_ID,HDF_BNDF_PLIST_ID,INDATA,1)
-   ENDIF
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-ENDDO
+CALL APPEND_STEP(HDF_BNDF_G5,HDF_BNDF_CRP_LIST,HDF_BNDF_PLIST_ID,HDF_BNDF_COUNTER,T,2*NMESHES,0_HSIZE_T,0_HSIZE_T)
 
 NCELLS = NCELLS_VTK
 NPOINTS = NPOINTS_VTK
@@ -5598,9 +2743,7 @@ DO NMNM=1,NMESHES
    NCELLS_ACCUM = NCELLS_ACCUM + NCELLS(NM1) + NCELLS(NM2)
 ENDDO
 
-! One collective write per boundary quantity, covering every mesh this rank owns.  The
-! previous version opened the dataset and wrote once per (mesh, quantity), then padded
-! with dummy collective writes so that ranks owning fewer meshes stayed in step.
+! One collective write per boundary quantity, covering every mesh this process owns.
 
 DATA_FILE_LOOP: DO NF=1,N_BNDF
 
@@ -5620,6 +2763,7 @@ DATA_FILE_LOOP: DO NF=1,N_BNDF
       NCELLS_START = NCELLS_OFFSET(NMNM)
       NPOINTS_ACCUM = NPOINTS_START
       NCELLS_ACCUM = NCELLS_START
+      NC = 0
       ! Write OBST boundary data
       IF (MESHES(NM)%N_PATCH>0) THEN
          ! Fill ALL_DATA with values from all patches in mesh NM
@@ -5642,13 +2786,13 @@ DATA_FILE_LOOP: DO NF=1,N_BNDF
 
          ! Stage ALL_DATA for the collective write below
          IF (BF%CELL_CENTERED) THEN
-            CALL ADD_BLOCK(NCELLS_START + INT(BASE_OFFSET_CELLS), NCELLS(NM1), ALL_DATA)
+            CALL ADD_BLOCK(NCELLS_START, NCELLS(NM1), ALL_DATA)
          ELSE
-            CALL ADD_BLOCK(NPOINTS_START + INT(BASE_OFFSET_PTS), NPOINTS(NM1), ALL_DATA)
+            CALL ADD_BLOCK(NPOINTS_START, NPOINTS(NM1), ALL_DATA)
          ENDIF
          DEALLOCATE(ALL_DATA)
       ENDIF
-      
+
       ! Write GEOM boundary data
       IF (MESHES(NM)%N_INTERNAL_CFACE_CELLS>0) THEN
          CALL GET_GEOMSIZES('INBOUND_FACES',0,0,0,0,0,0,NVERTS,NVERTS_CUTCELLS,NFACES,NFACES_CUTCELLS)
@@ -5656,20 +2800,24 @@ DATA_FILE_LOOP: DO NF=1,N_BNDF
             CALL PACK_VTK_GEOM(NM, BF%CELL_CENTERED, BF, ALL_DATA)
             ! Stage ALL_DATA for the collective write below
             IF (BF%CELL_CENTERED) THEN
-               CALL ADD_BLOCK(NCELLS_ACCUM + INT(BASE_OFFSET_CELLS), NCELLS(NM2), ALL_DATA)
+               CALL ADD_BLOCK(NCELLS_ACCUM, NCELLS(NM2), ALL_DATA)
             ELSE
-               CALL ADD_BLOCK(NPOINTS_ACCUM + INT(BASE_OFFSET_PTS), NPOINTS(NM2), ALL_DATA)
+               CALL ADD_BLOCK(NPOINTS_ACCUM, NPOINTS(NM2), ALL_DATA)
             ENDIF
             DEALLOCATE(ALL_DATA)
          ENDIF
       ENDIF
-      
+
    ENDDO MESH_LOOP_HDF
 
    IF (BF%CELL_CENTERED) THEN
-      CALL WRITE_VTKHDF_BNDF_DATA_MULTI(BF%SMOKEVIEW_LABEL(1:30),HDF_BNDF_G2,N_BLK,BLK_START,BLK_COUNT,BLK_DATA)
+      CALL APPEND_BLOCKS(HDF_BNDF_G2,TRIM(BF%SMOKEVIEW_LABEL(1:30)),VTK_STEP_CHUNK(NCELLS),SUM(NCELLS),N_BLK,&
+                         BLK_START,BLK_COUNT,HDF_BNDF_CRP_LIST,HDF_BNDF_PLIST_ID,BASE,FDATA=BLK_DATA)
+      CALL APPEND_STEP_INDEX(HDF_BNDF_G6,TRIM(BF%SMOKEVIEW_LABEL(1:30)),BASE,HDF_BNDF_CRP_LIST,HDF_BNDF_PLIST_ID)
    ELSE
-      CALL WRITE_VTKHDF_BNDF_DATA_MULTI(BF%SMOKEVIEW_LABEL(1:30),HDF_BNDF_G4,N_BLK,BLK_START,BLK_COUNT,BLK_DATA)
+      CALL APPEND_BLOCKS(HDF_BNDF_G4,TRIM(BF%SMOKEVIEW_LABEL(1:30)),VTK_STEP_CHUNK(NPOINTS),SUM(NPOINTS),N_BLK,&
+                         BLK_START,BLK_COUNT,HDF_BNDF_CRP_LIST,HDF_BNDF_PLIST_ID,BASE,FDATA=BLK_DATA)
+      CALL APPEND_STEP_INDEX(HDF_BNDF_G7,TRIM(BF%SMOKEVIEW_LABEL(1:30)),BASE,HDF_BNDF_CRP_LIST,HDF_BNDF_PLIST_ID)
    ENDIF
 
 ENDDO DATA_FILE_LOOP
@@ -5703,15 +2851,10 @@ N_BLK_TOT = N_BLK_TOT + COUNT
 END SUBROUTINE ADD_BLOCK
 
    !> \brief Count the points and cells a boundary patch contributes
-
    !>
-
    !> \param PA Patch to count
-
    !> \param PA_NPOINTS Number of points (out)
-
    !> \param PA_NCELLS Number of cells (out)
-
 
    SUBROUTINE GET_PA_POINTS_AND_CELLS(PA,PA_NPOINTS,PA_NCELLS)
       TYPE(PATCH_TYPE), POINTER, INTENT(IN) :: PA
@@ -5728,21 +2871,13 @@ END SUBROUTINE ADD_BLOCK
    ENDSUBROUTINE GET_PA_POINTS_AND_CELLS
 
    !> \brief Gather one patch's boundary values into a flat array for writing
-
    !>
-
    !> \param PA Patch to gather
-
    !> \param BF Boundary file the quantity belongs to
-
    !> \param IND Output quantity index
-
    !> \param PP Cell centered values on the patch
-
    !> \param PPN Node averaged values on the patch
-
    !> \param QQ_PACK Gathered values, allocated here (out)
-
 
    SUBROUTINE PACK_VTK_BNDF(PA,BF,IND,PP,PPN,QQ_PACK)
       IMPLICIT NONE
@@ -5850,17 +2985,11 @@ END SUBROUTINE ADD_BLOCK
    END SUBROUTINE PACK_VTK_BNDF
 
    !> \brief Gather the boundary values on a mesh's triangulated geometry
-
    !>
-
    !> \param NM Mesh number
-
    !> \param CELL_CENTERED True if the quantity is written on cells rather than points
-
    !> \param BF Boundary file the quantity belongs to
-
    !> \param VALS Gathered values, allocated here (out)
-
 
    SUBROUTINE PACK_VTK_GEOM(NM,CELL_CENTERED,BF,VALS)
       INTEGER, INTENT(IN) :: NM
@@ -5917,228 +3046,52 @@ END SUBROUTINE DUMP_BNDF_VTKHDF
 
 
 !------------------------------------------------------------------------------
-! MPI exchanges needed to replicate the per-mesh sizing information that the VTKHDF
-! writers need on every rank.  Previously carried in main.f90.
+! MPI exchange of the slice information every process needs before the VTKHDF files exist.
 !------------------------------------------------------------------------------
 
-#ifdef WITH_HDF5
-!> \brief Exchange information needed for output VTK geometry data
 
-SUBROUTINE EXCHANGE_NOBST_INFO
-
-USE GLOBAL_CONSTANTS, ONLY: N_MPI_PROCESSES,MY_RANK,PROCESS,NMESHES
-USE COMP_FUNCTIONS, ONLY: CURRENT_TIME
-USE MPI_F08
-INTEGER :: NM,IERR
-INTEGER, ALLOCATABLE, DIMENSION(:) :: INT_EXC
-REAL(EB) :: TNOW
-
-IF (N_MPI_PROCESSES==1) THEN
-   DO NM=1,NMESHES
-      MESHES(NM)%NP = NP(NM)
-      MESHES(NM)%NC = NC(NM)
-   ENDDO
-   RETURN
-ENDIF
-
-TNOW = CURRENT_TIME()
-
-! Each rank knows N_OBST, NP and NC for the meshes it owns and contributes zero for the
-! rest, so a single MAX reduction leaves every rank with the full picture.  This used to
-! be a rank-0 gather followed by a rank-0 scatter, both written as O(NMESHES*N_MPI_PROCESSES)
-! blocking point-to-point exchanges.
-
-ALLOCATE(INT_EXC(3*NMESHES)) ; INT_EXC = 0
-
-DO NM=1,NMESHES
-   IF (PROCESS(NM)/=MY_RANK) CYCLE
-   INT_EXC(3*NM-2) = MESHES(NM)%N_OBST
-   INT_EXC(3*NM-1) = NP(NM)
-   INT_EXC(3*NM  ) = NC(NM)
-ENDDO
-
-CALL MPI_ALLREDUCE(MPI_IN_PLACE,INT_EXC,3*NMESHES,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,IERR)
-
-DO NM=1,NMESHES
-   MESHES(NM)%N_OBST = MAX(MESHES(NM)%N_OBST,INT_EXC(3*NM-2))
-   MESHES(NM)%NP     = INT_EXC(3*NM-1)
-   MESHES(NM)%NC     = INT_EXC(3*NM  )
-ENDDO
-
-DEALLOCATE(INT_EXC)
-
-T_USED(11) = T_USED(11) + CURRENT_TIME() - TNOW
-
-END SUBROUTINE EXCHANGE_NOBST_INFO
-#endif
-
-!> \brief Number of Smoke3D points in a mesh
-
+!> \brief Give every process the quantity of every VTK slice entry
 !>
-
-!> \param NM Mesh number
-
-
-FUNCTION NP(NM)
-   INTEGER, INTENT(IN) :: NM
-   INTEGER :: NX, NY, NZ, NP
-   NX = SIZE(MESHES(NM)%X)
-   NY = SIZE(MESHES(NM)%Y)
-   NZ = SIZE(MESHES(NM)%Z)
-   NP = NX*NY*NZ
-END FUNCTION NP
-
-!> \brief Number of Smoke3D cells in a mesh
-
-!>
-
-!> \param NM Mesh number
-
-
-FUNCTION NC(NM)
-   INTEGER, INTENT(IN) :: NM
-   INTEGER :: NX, NY, NZ, NC
-   NX = SIZE(MESHES(NM)%X)
-   NY = SIZE(MESHES(NM)%Y)
-   NZ = SIZE(MESHES(NM)%Z)
-   NC = (NX-1)*(NY-1)*(NZ-1)
-END FUNCTION NC
-
-
-!> \brief Exchange information needed for output VTK slice data
+!> A process sets the quantity of the slice entries it reads, and leaves the others blank.
+!> An entry takes the quantity of the highest process that set it.  The quantities travel
+!> as bytes, with every process but that one contributing zeros, so one bitwise OR gives
+!> every process the whole list.  The slice topology is that of process 0.
 
 SUBROUTINE EXCHANGE_NSLICE_INFO
 
-USE GLOBAL_CONSTANTS, ONLY: N_MPI_PROCESSES,MY_RANK,PROCESS,NMESHES
 USE COMP_FUNCTIONS, ONLY: CURRENT_TIME
 USE MPI_F08
-TYPE (MPI_STATUS) :: MPISTATUS
-INTEGER :: NM,IERR,IPROC,I
-INTEGER, PARAMETER :: PADDING = 256
-LOGICAL, ALLOCATABLE, DIMENSION(:) :: EMPTY_UNIQUE_SLICE, UNIQUE_SLICE_IS_SL3D
-CHARACTER(200), ALLOCATABLE, DIMENSION(:) :: ALL_SLICE_QUANTITIES
-CHARACTER(:), ALLOCATABLE :: STRING_BUF
+INTEGER :: N,I,IERR
+INTEGER, ALLOCATABLE, DIMENSION(:) :: OWNER
+CHARACTER(200), ALLOCATABLE, DIMENSION(:) :: BUF
 REAL(EB) :: TNOW
 
-IF (N_MPI_PROCESSES==1) RETURN
-
+IF (N_MPI_PROCESSES==1 .OR. MESHES(1)%N_UNIQUE_SLCF==0) RETURN
 TNOW = CURRENT_TIME()
 
-! Copy SLICE components to mesh 1 for VTK output
-IF (MY_RANK==0) ALLOCATE(EMPTY_UNIQUE_SLICE(MESHES(1)%N_UNIQUE_SLCF))
-ALLOCATE(ALL_SLICE_QUANTITIES(MESHES(1)%N_SLCF_O*3))
-! Whether or not a slice is contained within the mesh
-IF (MESHES(1)%N_UNIQUE_SLCF>0) THEN
-   ! Get empty slice information from other meshes to rank 0
-   DO NM=1,NMESHES
-      DO IPROC=1,N_MPI_PROCESSES-1
-         IF (MY_RANK==IPROC.AND.IPROC==PROCESS(NM)) THEN
-            IF (MY_RANK/=0) THEN
-               CALL MPI_SEND(MESHES(NM)%EMPTY_UNIQUE_SLICE,MESHES(1)%N_UNIQUE_SLCF,MPI_LOGICAL,0,PROCESS(NM),MPI_COMM_WORLD,IERR)
-            ENDIF
-         ELSEIF (MY_RANK==0) THEN
-            IF (PROCESS(NM)==0) CYCLE
-            IF (PROCESS(NM)/=IPROC) CYCLE
-            CALL MPI_RECV(EMPTY_UNIQUE_SLICE(1),MESHES(1)%N_UNIQUE_SLCF,MPI_LOGICAL,IPROC,IPROC,MPI_COMM_WORLD,MPISTATUS,IERR)
-            MESHES(NM)%EMPTY_UNIQUE_SLICE = EMPTY_UNIQUE_SLICE
-         ENDIF
-      ENDDO
-   ENDDO
-   ! Send slice topology info from rank 0 to other ranks
-   IF (.NOT.ALLOCATED(MESHES(1)%UNIQUE_SLICE_IS_SL3D)) THEN
-      ALLOCATE(MESHES(1)%UNIQUE_SLICE_IS_SL3D(MESHES(1)%N_UNIQUE_SLCF))
-   ENDIF
-   ALLOCATE(UNIQUE_SLICE_IS_SL3D(MESHES(1)%N_UNIQUE_SLCF))
-   IF (MY_RANK==0) UNIQUE_SLICE_IS_SL3D = MESHES(1)%UNIQUE_SLICE_IS_SL3D
-   CALL MPI_BCAST(UNIQUE_SLICE_IS_SL3D,MESHES(1)%N_UNIQUE_SLCF,MPI_LOGICAL,0,MPI_COMM_WORLD,IERR)
-   MESHES(1)%UNIQUE_SLICE_IS_SL3D = UNIQUE_SLICE_IS_SL3D
-   DEALLOCATE(UNIQUE_SLICE_IS_SL3D)
-   ! Get slice quantities from other ranks
-   DO NM=1,NMESHES
-      DO IPROC=1,N_MPI_PROCESSES-1
-         IF (MY_RANK==IPROC.AND.IPROC==PROCESS(NM)) THEN
-            IF (MY_RANK/=0) THEN
-               ALLOCATE(CHARACTER(LEN=MESHES(1)%N_SLCF_O*(200+PADDING)*3) :: STRING_BUF)
-               DO I=1,MESHES(1)%N_SLCF_O*3
-                  STRING_BUF((I-1)*(200+PADDING)+1:(I-1)*(200+PADDING)+200) = MESHES(1)%ALL_SLICE_QUANTITIES(I)
-               ENDDO
-               CALL MPI_SEND(STRING_BUF,MESHES(1)%N_SLCF_O*(200+PADDING)*3,MPI_CHARACTER,0,PROCESS(NM),MPI_COMM_WORLD,IERR)
-               DEALLOCATE(STRING_BUF)
-            ENDIF
-         ELSEIF (MY_RANK==0) THEN
-            IF (PROCESS(NM)==0) CYCLE
-            IF (PROCESS(NM)/=IPROC) CYCLE
-            ALLOCATE(CHARACTER(MESHES(1)%N_SLCF_O*(200+PADDING)*3) :: STRING_BUF)
-            CALL MPI_RECV(STRING_BUF,MESHES(1)%N_SLCF_O*(200+PADDING)*3,MPI_CHARACTER,IPROC,IPROC,MPI_COMM_WORLD,MPISTATUS,IERR)
-            QUANTITY_LOOP: DO I=1,MESHES(1)%N_SLCF_O*3
-               ALL_SLICE_QUANTITIES(I) = STRING_BUF((I-1)*(200+PADDING)+1:(I-1)*(200+PADDING)+200)
-               IF (ALL_SLICE_QUANTITIES(I)=="") CYCLE QUANTITY_LOOP
-               MESHES(1)%ALL_SLICE_QUANTITIES(I) = ALL_SLICE_QUANTITIES(I)
-            ENDDO QUANTITY_LOOP
-            DEALLOCATE(STRING_BUF)
-         ENDIF
-      ENDDO
-   ENDDO
-   ! Send slice quantity info from rank 0 to other ranks
-   ALLOCATE(CHARACTER(LEN=MESHES(1)%N_SLCF_O*(200+PADDING)*3) :: STRING_BUF)
-   IF (MY_RANK==0) THEN
-      DO I=1,MESHES(1)%N_SLCF_O*3
-         STRING_BUF((I-1)*(200+PADDING)+1:(I-1)*(200+PADDING)+200) = MESHES(1)%ALL_SLICE_QUANTITIES(I)
-      ENDDO
-   ENDIF
-   CALL MPI_BCAST(STRING_BUF,MESHES(1)%N_SLCF_O*(200+PADDING)*3,MPI_CHARACTER,0,MPI_COMM_WORLD,IERR)
-   IF (MY_RANK/=0) THEN
-      QUANTITY_LOOP2: DO I=1,MESHES(1)%N_SLCF_O*3
-         ALL_SLICE_QUANTITIES(I) = STRING_BUF((I-1)*(200+PADDING)+1:(I-1)*(200+PADDING)+200)
-         MESHES(1)%ALL_SLICE_QUANTITIES(I) = ALL_SLICE_QUANTITIES(I)
-      ENDDO QUANTITY_LOOP2
-   ENDIF
-   DEALLOCATE(STRING_BUF)
-ENDIF
+N = MESHES(1)%N_SLCF_O*3
+ALLOCATE(OWNER(N),BUF(N))
+OWNER = -1
+DO I=1,N
+   IF (MESHES(1)%ALL_SLICE_QUANTITIES(I)/='') OWNER(I) = MY_RANK
+ENDDO
+CALL MPI_ALLREDUCE(MPI_IN_PLACE,OWNER,N,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,IERR)
+DO I=1,N
+   BUF(I) = REPEAT(ACHAR(0),200)
+   IF (OWNER(I)==MY_RANK) BUF(I) = MESHES(1)%ALL_SLICE_QUANTITIES(I)
+ENDDO
+CALL MPI_ALLREDUCE(MPI_IN_PLACE,BUF,200*N,MPI_BYTE,MPI_BOR,MPI_COMM_WORLD,IERR)
+DO I=1,N
+   IF (OWNER(I)>=0) MESHES(1)%ALL_SLICE_QUANTITIES(I) = BUF(I)
+ENDDO
+DEALLOCATE(OWNER,BUF)
 
-IF (MY_RANK==0) DEALLOCATE(EMPTY_UNIQUE_SLICE)
-DEALLOCATE(ALL_SLICE_QUANTITIES)
+IF (.NOT.ALLOCATED(MESHES(1)%UNIQUE_SLICE_IS_SL3D)) ALLOCATE(MESHES(1)%UNIQUE_SLICE_IS_SL3D(MESHES(1)%N_UNIQUE_SLCF))
+CALL MPI_BCAST(MESHES(1)%UNIQUE_SLICE_IS_SL3D,MESHES(1)%N_UNIQUE_SLCF,MPI_LOGICAL,0,MPI_COMM_WORLD,IERR)
 
 T_USED(11) = T_USED(11) + CURRENT_TIME() - TNOW
 
 END SUBROUTINE EXCHANGE_NSLICE_INFO
-
-!> \brief Exchange information needed for output VTK boundary data
-
-SUBROUTINE EXCHANGE_NPATCH_INFO
-
-USE GLOBAL_CONSTANTS, ONLY: N_MPI_PROCESSES,MY_RANK,PROCESS,NMESHES
-USE COMP_FUNCTIONS, ONLY: CURRENT_TIME
-USE MPI_F08
-INTEGER :: NM,IERR
-INTEGER, ALLOCATABLE, DIMENSION(:) :: N_PATCH_ALL
-REAL(EB) :: TNOW
-
-IF (N_MPI_PROCESSES==1) RETURN
-
-TNOW = CURRENT_TIME()
-
-! One MAX reduction in place of the previous O(NMESHES*N_MPI_PROCESSES) rank-0 gather.
-! Every rank now ends up with N_PATCH for every mesh, not just rank 0.
-
-ALLOCATE(N_PATCH_ALL(NMESHES)) ; N_PATCH_ALL = 0
-
-DO NM=1,NMESHES
-   IF (PROCESS(NM)/=MY_RANK) CYCLE
-   N_PATCH_ALL(NM) = MESHES(NM)%N_PATCH
-ENDDO
-
-CALL MPI_ALLREDUCE(MPI_IN_PLACE,N_PATCH_ALL,NMESHES,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,IERR)
-
-DO NM=1,NMESHES
-   MESHES(NM)%N_PATCH = N_PATCH_ALL(NM)
-ENDDO
-
-DEALLOCATE(N_PATCH_ALL)
-
-T_USED(11) = T_USED(11) + CURRENT_TIME() - TNOW
-
-END SUBROUTINE EXCHANGE_NPATCH_INFO
 
 
 #ifdef WITH_HDF5
@@ -6156,93 +3109,139 @@ END SUBROUTINE EXCHANGE_NPATCH_INFO
 ! other VTKHDF outputs.
 !------------------------------------------------------------------------------
 
-!> \brief Return the current length of the slowest-varying dimension of a dataset
 
-SUBROUTINE GET_DATASET_LENGTH(GROUP_ID,SNAME,LENGTH)
-INTEGER(HID_T), INTENT(IN) :: GROUP_ID
-CHARACTER(*), INTENT(IN) :: SNAME
-INTEGER(HSIZE_T), INTENT(OUT) :: LENGTH
-INTEGER(HID_T) :: DSET_ID,DATASPACE
-INTEGER(HSIZE_T), DIMENSION(2) :: CDIM,MDIM
-INTEGER :: ERROR,RANK
-LOGICAL :: LINK_EXISTS
-
-LENGTH = 0_HSIZE_T
-IF (.NOT.VTK_DSET_CACHE_FIND(GROUP_ID,SNAME,DSET_ID)) THEN
-   CALL H5LEXISTS_F(GROUP_ID,SNAME,LINK_EXISTS,ERROR)
-   IF (.NOT.LINK_EXISTS) RETURN
-   CALL H5DOPEN_F(GROUP_ID,SNAME,DSET_ID,ERROR)
-   CALL VTK_DSET_CACHE_ADD(GROUP_ID,SNAME,DSET_ID)
-ENDIF
-CALL H5DGET_SPACE_F(DSET_ID,DATASPACE,ERROR)
-CALL H5SGET_SIMPLE_EXTENT_NDIMS_F(DATASPACE,RANK,ERROR)
-CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE,CDIM,MDIM,ERROR)
-LENGTH = CDIM(RANK)
-CALL H5SCLOSE_F(DATASPACE,ERROR)
-CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-END SUBROUTINE GET_DATASET_LENGTH
-
-
-!> \brief Append one integer to a rank-1 dataset under the Steps group
+!> \brief Append one value to a dataset under the Steps group
+!>
+!> \param GROUP_ID Steps group, or one of the data offset groups under it
+!> \param SNAME Dataset name
+!> \param IVAL Value to append
+!> \param CRP_LIST Dataset creation property list, used if the dataset has to be created
+!> \param PLIST_ID Data transfer property list
+!>
+!> The values are offsets into datasets that grow at every output time, so they are 64 bit
+!> integers: the data of a large case passes 2**31 values within a few dozen output times.
+!> Every process takes part in the collective write, but only process 0 contributes the value.
 
 SUBROUTINE APPEND_STEP_INDEX(GROUP_ID,SNAME,IVAL,CRP_LIST,PLIST_ID)
+USE, INTRINSIC :: ISO_C_BINDING, ONLY: C_LOC
 INTEGER(HID_T), INTENT(IN) :: GROUP_ID
 INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST,PLIST_ID
 CHARACTER(*), INTENT(IN) :: SNAME
-INTEGER(IB32), INTENT(IN) :: IVAL
-INTEGER(HID_T) :: DSET_ID
-INTEGER(HSIZE_T), DIMENSION(1) :: CDIM1,DDIM1,MDIM
-INTEGER(IB32), DIMENSION(1) :: INDATA
+INTEGER(HSIZE_T), INTENT(IN) :: IVAL
+INTEGER(HSIZE_T), DIMENSION(1), TARGET :: BUF
+INTEGER(HID_T) :: DSET_ID,MEMSPACE,DATASPACE
+INTEGER(HSIZE_T), DIMENSION(1) :: CHUNK,DIMS,MDIM,COUNT,NEW_DIMS
 INTEGER :: ERROR
 
-CDIM1 = (/1_HSIZE_T/) ; DDIM1 = (/0_HSIZE_T/) ; MDIM = (/H5S_UNLIMITED_F/)
-INDATA = IVAL
-CALL PARALLEL_INIT_I32(GROUP_ID,SNAME,CRP_LIST,1,CDIM1,DDIM1,DSET_ID,PLIST_ID,MDIM)
-CALL APPEND_RANK1_DATASET_I32(DSET_ID,PLIST_ID,INDATA,1)
+CHUNK = VTK_CHUNK_MIN ; DIMS = 0_HSIZE_T ; MDIM = H5S_UNLIMITED_F ; COUNT = 1_HSIZE_T
+BUF = IVAL
+CALL PARALLEL_INIT(H5T_STD_I64LE,GROUP_ID,SNAME,CRP_LIST,1,CHUNK,DIMS,DSET_ID,PLIST_ID,MDIM)
+CALL H5DGET_SPACE_F(DSET_ID,DATASPACE,ERROR)
+CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE,DIMS,MDIM,ERROR)
+CALL H5SCLOSE_F(DATASPACE,ERROR)
+NEW_DIMS = DIMS + COUNT
+CALL H5DSET_EXTENT_F(DSET_ID,NEW_DIMS,ERROR)
+CALL H5DGET_SPACE_F(DSET_ID,DATASPACE,ERROR)
+CALL H5SCREATE_SIMPLE_F(1,COUNT,MEMSPACE,ERROR)
+IF (MY_RANK==0) THEN
+   CALL H5SSELECT_HYPERSLAB_F(DATASPACE,H5S_SELECT_SET_F,DIMS,COUNT,ERROR)
+ELSE
+   CALL H5SSELECT_NONE_F(DATASPACE,ERROR)
+   CALL H5SSELECT_NONE_F(MEMSPACE,ERROR)
+ENDIF
+CALL H5DWRITE_F(DSET_ID,H5KIND_TO_TYPE(HSIZE_T,H5_INTEGER_KIND),C_LOC(BUF),ERROR,&
+                MEM_SPACE_ID=MEMSPACE,FILE_SPACE_ID=DATASPACE,XFER_PRP=PLIST_ID)
+CALL H5SCLOSE_F(MEMSPACE,ERROR)
+CALL H5SCLOSE_F(DATASPACE,ERROR)
 CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
 
 END SUBROUTINE APPEND_STEP_INDEX
 
 
-!> \brief Extend a rank-1 dataset by N_TOTAL and write this rank's blocks in one call
+!> \brief Append one output time to the Steps group of a time series VTKHDF file
+!>
+!> \param G5 VTKHDF/Steps group
+!> \param CRP_LIST Dataset creation property list, used if a dataset has to be created
+!> \param PLIST_ID Data transfer property list
+!> \param NSTEPS Number of output times in the file, counted up here
+!> \param T Current simulation time (s)
+!> \param NPARTS Number of parts in the output time
+!> \param PART_OFFSET Where the output time's parts begin
+!> \param POINT_OFFSET Where the output time's points begin.  Its cells and connectivity begin
+!>        at the same place, because the only output whose grid changes has one cell per point.
+!>
+!> Outputs whose grid is written once pass zero offsets, so every output time refers to it.
+
+SUBROUTINE APPEND_STEP(G5,CRP_LIST,PLIST_ID,NSTEPS,T,NPARTS,PART_OFFSET,POINT_OFFSET)
+INTEGER(HID_T), INTENT(IN) :: G5
+INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST,PLIST_ID,NSTEPS
+REAL(EB), INTENT(IN) :: T
+INTEGER, INTENT(IN) :: NPARTS
+INTEGER(HSIZE_T), INTENT(IN) :: PART_OFFSET,POINT_OFFSET
+INTEGER(HID_T) :: DSET_ID
+INTEGER(HSIZE_T), DIMENSION(1) :: CHUNK,DIMS,MDIM
+REAL(FB), DIMENSION(1) :: VTK_T
+INTEGER :: ERROR
+
+CHUNK = VTK_CHUNK_MIN ; DIMS = 0_HSIZE_T ; MDIM = H5S_UNLIMITED_F
+VTK_T = REAL(T,FB)
+CALL PARALLEL_INIT(H5T_IEEE_F32LE,G5,'Values',CRP_LIST,1,CHUNK,DIMS,DSET_ID,PLIST_ID,MDIM)
+CALL APPEND_RANK1_DATASET_F32(DSET_ID,PLIST_ID,VTK_T,1)
+CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
+CALL APPEND_STEP_INDEX(G5,'NumberOfParts',INT(NPARTS,HSIZE_T),CRP_LIST,PLIST_ID)
+CALL APPEND_STEP_INDEX(G5,'PartOffsets',PART_OFFSET,CRP_LIST,PLIST_ID)
+CALL APPEND_STEP_INDEX(G5,'PointOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID)
+CALL APPEND_STEP_INDEX(G5,'CellOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID)
+CALL APPEND_STEP_INDEX(G5,'ConnectivityIdOffsets',POINT_OFFSET,CRP_LIST,PLIST_ID)
+NSTEPS = NSTEPS + 1
+CHUNK = 1_HSIZE_T
+CALL ADD_ATTRIBUTE_INT(G5,CHUNK,'NSteps',NSTEPS)
+
+END SUBROUTINE APPEND_STEP
+
+
+!> \brief Lengthen a rank one dataset and write this process's blocks of the new part in one call
 !>
 !> \param GROUP_ID Group holding the dataset
 !> \param SNAME Dataset name
-!> \param CHUNK Chunk size used if the dataset has to be created
-!> \param N_TOTAL Number of elements added by all ranks together
-!> \param N_BLK Number of blocks this rank contributes
+!> \param CHUNK Chunk length, used if the dataset has to be created
+!> \param N_TOTAL Number of elements all processes add together
+!> \param N_BLK Number of blocks this process writes
 !> \param BLK_START Start of each block, relative to the previous end of the dataset
 !> \param BLK_COUNT Length of each block
-!> \param IDATA Integer data, blocks concatenated (pass a zero-size array if N_BLK is 0)
+!> \param CRP_LIST Dataset creation property list, used if the dataset has to be created
+!> \param PLIST_ID Data transfer property list
+!> \param BASE Previous length of the dataset, which is where the new elements begin (out)
+!> \param IDATA Integer data, blocks concatenated
 !> \param FDATA Real data, as an alternative to IDATA
 !> \param BDATA One-byte integer data, as an alternative to IDATA
+!>
+!> Extending and writing the dataset are collective, so every process calls this, with no
+!> blocks if it has nothing to add.
 
-SUBROUTINE PART_APPEND_1D(GROUP_ID,SNAME,CHUNK,N_TOTAL,N_BLK,BLK_START,BLK_COUNT,CRP_LIST,PLIST_ID,&
-                          IDATA,FDATA,BDATA)
+SUBROUTINE APPEND_BLOCKS(GROUP_ID,SNAME,CHUNK,N_TOTAL,N_BLK,BLK_START,BLK_COUNT,CRP_LIST,PLIST_ID,BASE,&
+                         IDATA,FDATA,BDATA)
 INTEGER(HID_T), INTENT(IN) :: GROUP_ID
 INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST,PLIST_ID
 CHARACTER(*), INTENT(IN) :: SNAME
 INTEGER, INTENT(IN) :: CHUNK,N_TOTAL,N_BLK
 INTEGER, DIMENSION(:), INTENT(IN) :: BLK_START,BLK_COUNT
+INTEGER(HSIZE_T), INTENT(OUT) :: BASE
 INTEGER, DIMENSION(*), INTENT(IN), OPTIONAL :: IDATA
 REAL(FB), DIMENSION(*), INTENT(IN), OPTIONAL :: FDATA
 INTEGER(IB8), DIMENSION(*), INTENT(IN), OPTIONAL :: BDATA
-INTEGER(HID_T) :: DSET_ID,MEMSPACE,DATASPACE
+INTEGER(HID_T) :: DSET_ID,TYPE_ID,MEMSPACE,DATASPACE
 INTEGER(HSIZE_T), DIMENSION(1) :: CDIM,MDIM,SIZE1,START1,EXTENT1
-INTEGER(HSIZE_T) :: BASE,NLOC
+INTEGER(HSIZE_T) :: NLOC
 INTEGER :: I,ERROR
 
-CDIM = (/INT(MAX(1,CHUNK),HSIZE_T)/)
-MDIM = (/H5S_UNLIMITED_F/)
-START1 = (/0_HSIZE_T/)
-IF (PRESENT(BDATA)) THEN
-   CALL PARALLEL_INIT_U8(GROUP_ID,SNAME,CRP_LIST,1,CDIM,START1,DSET_ID,PLIST_ID,MDIM)
-ELSEIF (PRESENT(FDATA)) THEN
-   CALL PARALLEL_INIT_F32(GROUP_ID,SNAME,CRP_LIST,1,CDIM,START1,DSET_ID,PLIST_ID,MDIM)
-ELSE
-   CALL PARALLEL_INIT_I32(GROUP_ID,SNAME,CRP_LIST,1,CDIM,START1,DSET_ID,PLIST_ID,MDIM)
-ENDIF
+TYPE_ID = H5T_STD_I32LE
+IF (PRESENT(FDATA)) TYPE_ID = H5T_IEEE_F32LE
+IF (PRESENT(BDATA)) TYPE_ID = H5T_STD_U8LE
+CDIM = INT(MAX(1,CHUNK),HSIZE_T)
+MDIM = H5S_UNLIMITED_F
+START1 = 0_HSIZE_T
+CALL PARALLEL_INIT(TYPE_ID,GROUP_ID,SNAME,CRP_LIST,1,CDIM,START1,DSET_ID,PLIST_ID,MDIM)
 
 CALL H5DGET_SPACE_F(DSET_ID,DATASPACE,ERROR)
 CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE,CDIM,MDIM,ERROR)
@@ -6261,31 +3260,28 @@ DO I=1,N_BLK
    CALL H5SSELECT_HYPERSLAB_F(DATASPACE,H5S_SELECT_OR_F,START1,EXTENT1,ERROR)
    NLOC = NLOC + EXTENT1(1)
 ENDDO
-
 EXTENT1 = NLOC
 CALL H5SCREATE_SIMPLE_F(1,EXTENT1,MEMSPACE,ERROR)
 IF (NLOC==0_HSIZE_T) CALL H5SSELECT_NONE_F(MEMSPACE,ERROR)
 IF (PRESENT(BDATA)) THEN
-   CALL H5DWRITE_F(DSET_ID,H5T_STD_U8LE,BDATA,EXTENT1,ERROR,&
-                   MEM_SPACE_ID=MEMSPACE,FILE_SPACE_ID=DATASPACE,XFER_PRP=PLIST_ID)
+   CALL H5DWRITE_F(DSET_ID,TYPE_ID,BDATA,EXTENT1,ERROR,MEM_SPACE_ID=MEMSPACE,FILE_SPACE_ID=DATASPACE,XFER_PRP=PLIST_ID)
 ELSEIF (PRESENT(FDATA)) THEN
-   CALL H5DWRITE_F(DSET_ID,H5T_IEEE_F32LE,FDATA,EXTENT1,ERROR,&
-                   MEM_SPACE_ID=MEMSPACE,FILE_SPACE_ID=DATASPACE,XFER_PRP=PLIST_ID)
+   CALL H5DWRITE_F(DSET_ID,TYPE_ID,FDATA,EXTENT1,ERROR,MEM_SPACE_ID=MEMSPACE,FILE_SPACE_ID=DATASPACE,XFER_PRP=PLIST_ID)
 ELSE
-   CALL H5DWRITE_F(DSET_ID,H5T_STD_I32LE,IDATA,EXTENT1,ERROR,&
-                   MEM_SPACE_ID=MEMSPACE,FILE_SPACE_ID=DATASPACE,XFER_PRP=PLIST_ID)
+   CALL H5DWRITE_F(DSET_ID,TYPE_ID,IDATA,EXTENT1,ERROR,MEM_SPACE_ID=MEMSPACE,FILE_SPACE_ID=DATASPACE,XFER_PRP=PLIST_ID)
 ENDIF
-
 CALL H5SCLOSE_F(MEMSPACE,ERROR)
 CALL H5SCLOSE_F(DATASPACE,ERROR)
 CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
 
-END SUBROUTINE PART_APPEND_1D
+END SUBROUTINE APPEND_BLOCKS
 
 
-!> \brief Extend a (3,N) dataset by N_TOTAL points and write this rank's blocks in one call
+!> \brief Lengthen a (3,N) dataset of points and write this process's blocks of the new part in one call
+!>
+!> The arguments are those of APPEND_BLOCKS, with NOFILTER to store the points uncompressed.
 
-SUBROUTINE PART_APPEND_2D(GROUP_ID,SNAME,CHUNK,N_TOTAL,N_BLK,BLK_START,BLK_COUNT,CRP_LIST,PLIST_ID,FDATA,NOFILTER)
+SUBROUTINE APPEND_POINTS(GROUP_ID,SNAME,CHUNK,N_TOTAL,N_BLK,BLK_START,BLK_COUNT,CRP_LIST,PLIST_ID,FDATA,NOFILTER)
 INTEGER(HID_T), INTENT(IN) :: GROUP_ID
 INTEGER(HID_T), INTENT(INOUT) :: CRP_LIST,PLIST_ID
 CHARACTER(*), INTENT(IN) :: SNAME
@@ -6301,7 +3297,7 @@ INTEGER :: I,ERROR
 CDIM = (/3_HSIZE_T,INT(MAX(1,CHUNK),HSIZE_T)/)
 MDIM = (/3_HSIZE_T,H5S_UNLIMITED_F/)
 START2 = (/3_HSIZE_T,0_HSIZE_T/)
-CALL PARALLEL_INIT_F32(GROUP_ID,SNAME,CRP_LIST,2,CDIM,START2,DSET_ID,PLIST_ID,MDIM,NOFILTER)
+CALL PARALLEL_INIT(H5T_IEEE_F32LE,GROUP_ID,SNAME,CRP_LIST,2,CDIM,START2,DSET_ID,PLIST_ID,MDIM,NOFILTER)
 
 CALL H5DGET_SPACE_F(DSET_ID,DATASPACE,ERROR)
 CALL H5SGET_SIMPLE_EXTENT_DIMS_F(DATASPACE,CDIM,MDIM,ERROR)
@@ -6331,11 +3327,10 @@ CALL H5SCLOSE_F(MEMSPACE,ERROR)
 CALL H5SCLOSE_F(DATASPACE,ERROR)
 CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
 
-END SUBROUTINE PART_APPEND_2D
+END SUBROUTINE APPEND_POINTS
 
 
 !> \brief Create one VTKHDF particle file per Lagrangian particle class
-
 !> \brief Record a particle class's colour on the file's VTKHDF group
 !>
 !> \param N Particle class index
@@ -6358,17 +3353,9 @@ END SUBROUTINE WRITE_PART_COLOR
 
 
 !> \brief Create one VTKHDF file per particle class
-
-
 !>
-
-
 !> Unlike the other outputs the particle geometry changes at every output time, so
-
-
 !> only the file and its groups are made here; the points arrive with the data.
-
-
 
 SUBROUTINE INITIALIZE_VTKHDF_PART()
 
@@ -6403,8 +3390,6 @@ END SUBROUTINE INITIALIZE_VTKHDF_PART
 
 !> \brief Reopen the particle VTKHDF files, when the files are not held open
 
-
-
 SUBROUTINE OPEN_VTKHDF_PART()
 CHARACTER(FN_LENGTH) :: FILENAME
 INTEGER :: N
@@ -6419,8 +3404,6 @@ END SUBROUTINE OPEN_VTKHDF_PART
 
 
 !> \brief Close the particle VTKHDF files
-
-
 
 SUBROUTINE CLOSE_VTKHDF_PART()
 INTEGER :: N
@@ -6440,17 +3423,14 @@ SUBROUTINE DUMP_PART_VTKHDF(T)
 
 USE MEMORY_FUNCTIONS, ONLY: CHKMEMERR
 REAL(EB), INTENT(IN) :: T
-INTEGER :: N,NN,NM,IP,NPP,IZERO,IERR,IOFF,NQ,NPTS_STEP,NOFF_STEP,N_LOCAL,N_MESH_LOCAL,NLOC_PTS,NP_LOCAL,NB
+INTEGER :: N,NN,NM,IP,NPP,IZERO,IERR,IOFF,NQ,NPTS_STEP,NOFF_STEP,N_LOCAL,N_MESH_LOCAL,NLOC_PTS,NP_LOCAL,NB,NCHUNK
 INTEGER(HSIZE_T) :: POINT_BASE,PART_BASE
 INTEGER, ALLOCATABLE, DIMENSION(:) :: NPOINTS,POINT_OFFSET,OFFS_OFFSET,TA,CONN,OFFS,&
                                       BLK_START,BLK_COUNT,OBLK_START,OBLK_COUNT
 REAL(FB), ALLOCATABLE, DIMENSION(:,:) :: VERTICES
 REAL(FB), ALLOCATABLE, DIMENSION(:,:) :: QP
 INTEGER(IB8), ALLOCATABLE, DIMENSION(:) :: TYPES
-INTEGER(HID_T) :: DSET_ID
-INTEGER(HSIZE_T), DIMENSION(1) :: CDIM1,DDIM1,MDIM
-REAL(FB), DIMENSION(1) :: VTK_T
-INTEGER :: ERROR
+INTEGER(HSIZE_T) :: BASE
 TYPE (BOUNDARY_COORD_TYPE), POINTER :: BC
 
 IF (N_LAGRANGIAN_CLASSES<1) RETURN
@@ -6459,8 +3439,6 @@ ALLOCATE(NPOINTS(NMESHES)) ; ALLOCATE(POINT_OFFSET(NMESHES)) ; ALLOCATE(OFFS_OFF
 N_MESH_LOCAL = MAX(1,UPPER_MESH_INDEX-LOWER_MESH_INDEX+1)
 ALLOCATE(BLK_START(N_MESH_LOCAL))  ; ALLOCATE(BLK_COUNT(N_MESH_LOCAL))
 ALLOCATE(OBLK_START(N_MESH_LOCAL)) ; ALLOCATE(OBLK_COUNT(N_MESH_LOCAL))
-
-CDIM1 = (/1_HSIZE_T/) ; DDIM1 = (/0_HSIZE_T/) ; MDIM = (/H5S_UNLIMITED_F/)
 
 CLASS_LOOP: DO N=1,N_LAGRANGIAN_CLASSES
 
@@ -6492,46 +3470,19 @@ CLASS_LOOP: DO N=1,N_LAGRANGIAN_CLASSES
       NOFF_STEP = NOFF_STEP + NPOINTS(NM) + 1   ! NCELLS+1 offsets per part
    ENDDO
 
-   ! Where this step starts within the appended arrays
-
-   CALL GET_DATASET_LENGTH(HDF_PART_G1(N),'NumberOfPoints',PART_BASE)
-   CALL GET_DATASET_LENGTH(HDF_PART_G1(N),'Types',POINT_BASE)
-
-   ! Steps metadata.  One cell per particle, so the cell and connectivity-id offsets are
-   ! the same as the point offset.
-
-   VTK_T = REAL(T,FB)
-   CALL PARALLEL_INIT_F32(HDF_PART_G5(N),'Values',HDF_PART_CRP_LIST(N),1,CDIM1,DDIM1,&
-                          DSET_ID,HDF_PART_PLIST_ID(N),MDIM)
-   CALL APPEND_RANK1_DATASET_F32(DSET_ID,HDF_PART_PLIST_ID(N),VTK_T,1)
-   CALL VTK_DSET_RELEASE(DSET_ID,ERROR)
-
-   CALL APPEND_STEP_INDEX(HDF_PART_G5(N),'PartOffsets',INT(PART_BASE,IB32),&
-                          HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N))
-   CALL APPEND_STEP_INDEX(HDF_PART_G5(N),'NumberOfParts',INT(NMESHES,IB32),&
-                          HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N))
-   CALL APPEND_STEP_INDEX(HDF_PART_G5(N),'PointOffsets',INT(POINT_BASE,IB32),&
-                          HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N))
-   CALL APPEND_STEP_INDEX(HDF_PART_G5(N),'CellOffsets',INT(POINT_BASE,IB32),&
-                          HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N))
-   CALL APPEND_STEP_INDEX(HDF_PART_G5(N),'ConnectivityIdOffsets',INT(POINT_BASE,IB32),&
-                          HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N))
-
-   HDF_PART_COUNTER(N) = HDF_PART_COUNTER(N) + 1
-   CALL ADD_ATTRIBUTE_INT(HDF_PART_G5(N),CDIM1,'NSteps',HDF_PART_COUNTER(N))
-
-   ! Per-part counts.  Every rank knows them for every mesh, so rank 0 writes the whole
+   ! Per-part counts.  Every process knows them for every mesh, so process 0 writes the whole
    ! block and the others contribute nothing; the call itself stays collective.
 
    NB = 0
    IF (MY_RANK==0) NB = 1
    BLK_START(1) = 0 ; BLK_COUNT(1) = NMESHES
-   CALL PART_APPEND_1D(HDF_PART_G1(N),'NumberOfPoints',NMESHES,NMESHES,NB,BLK_START,BLK_COUNT,&
-                       HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),IDATA=NPOINTS)
-   CALL PART_APPEND_1D(HDF_PART_G1(N),'NumberOfCells',NMESHES,NMESHES,NB,BLK_START,BLK_COUNT,&
-                       HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),IDATA=NPOINTS)
-   CALL PART_APPEND_1D(HDF_PART_G1(N),'NumberOfConnectivityIds',NMESHES,NMESHES,NB,BLK_START,BLK_COUNT,&
-                       HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),IDATA=NPOINTS)
+   NCHUNK = MAX(NMESHES,INT(VTK_CHUNK_MIN))
+   CALL APPEND_BLOCKS(HDF_PART_G1(N),'NumberOfPoints',NCHUNK,NMESHES,NB,BLK_START,BLK_COUNT,&
+                      HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),PART_BASE,IDATA=NPOINTS)
+   CALL APPEND_BLOCKS(HDF_PART_G1(N),'NumberOfCells',NCHUNK,NMESHES,NB,BLK_START,BLK_COUNT,&
+                      HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),BASE,IDATA=NPOINTS)
+   CALL APPEND_BLOCKS(HDF_PART_G1(N),'NumberOfConnectivityIds',NCHUNK,NMESHES,NB,BLK_START,BLK_COUNT,&
+                      HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),BASE,IDATA=NPOINTS)
 
    ! Gather this rank's particles
 
@@ -6582,26 +3533,30 @@ CLASS_LOOP: DO N=1,N_LAGRANGIAN_CLASSES
    ! Particle coordinates are scattered, so deflate returns about 1.2x on them for the full
    ! CPU price.  The arrays around them return 4x to 130x and stay compressed.
 
-   CALL PART_APPEND_2D(HDF_PART_G1(N),'Points',VTK_PART_CHUNK,NPTS_STEP,N_LOCAL,BLK_START,BLK_COUNT,&
+   CALL APPEND_POINTS(HDF_PART_G1(N),'Points',VTK_PART_CHUNK,NPTS_STEP,N_LOCAL,BLK_START,BLK_COUNT,&
                        HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),VERTICES,NOFILTER=.TRUE.)
-   CALL PART_APPEND_1D(HDF_PART_G1(N),'Connectivity',VTK_PART_CHUNK,NPTS_STEP,N_LOCAL,BLK_START,BLK_COUNT,&
-                       HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),IDATA=CONN)
-   CALL PART_APPEND_1D(HDF_PART_G1(N),'Offsets',VTK_PART_CHUNK,NOFF_STEP,N_LOCAL,OBLK_START,OBLK_COUNT,&
-                       HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),IDATA=OFFS)
-   CALL PART_APPEND_1D(HDF_PART_G1(N),'Types',VTK_PART_CHUNK,NPTS_STEP,N_LOCAL,BLK_START,BLK_COUNT,&
-                       HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),BDATA=TYPES)
+   CALL APPEND_BLOCKS(HDF_PART_G1(N),'Connectivity',VTK_PART_CHUNK,NPTS_STEP,N_LOCAL,BLK_START,BLK_COUNT,&
+                      HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),BASE,IDATA=CONN)
+   CALL APPEND_BLOCKS(HDF_PART_G1(N),'Offsets',VTK_PART_CHUNK,NOFF_STEP,N_LOCAL,OBLK_START,OBLK_COUNT,&
+                      HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),BASE,IDATA=OFFS)
+   CALL APPEND_BLOCKS(HDF_PART_G1(N),'Types',VTK_PART_CHUNK,NPTS_STEP,N_LOCAL,BLK_START,BLK_COUNT,&
+                      HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),POINT_BASE,BDATA=TYPES)
 
-   CALL PART_APPEND_1D(HDF_PART_G4(N),'TAG',VTK_PART_CHUNK,NPTS_STEP,N_LOCAL,BLK_START,BLK_COUNT,&
-                       HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),IDATA=TA)
-   CALL APPEND_STEP_INDEX(HDF_PART_G7(N),'TAG',INT(POINT_BASE,IB32),&
-                          HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N))
+   CALL APPEND_BLOCKS(HDF_PART_G4(N),'TAG',VTK_PART_CHUNK,NPTS_STEP,N_LOCAL,BLK_START,BLK_COUNT,&
+                      HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),BASE,IDATA=TA)
+   CALL APPEND_STEP_INDEX(HDF_PART_G7(N),'TAG',BASE,HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N))
    DO NN=1,NQ
-      CALL PART_APPEND_1D(HDF_PART_G4(N),TRIM(LPC%SMOKEVIEW_LABEL(NN)),VTK_PART_CHUNK,NPTS_STEP,&
-                          N_LOCAL,BLK_START,BLK_COUNT,HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),&
-                          FDATA=QP(:,NN))
-      CALL APPEND_STEP_INDEX(HDF_PART_G7(N),TRIM(LPC%SMOKEVIEW_LABEL(NN)),INT(POINT_BASE,IB32),&
-                             HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N))
+      CALL APPEND_BLOCKS(HDF_PART_G4(N),TRIM(LPC%SMOKEVIEW_LABEL(NN)),VTK_PART_CHUNK,NPTS_STEP,&
+                         N_LOCAL,BLK_START,BLK_COUNT,HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),BASE,&
+                         FDATA=QP(:,NN))
+      CALL APPEND_STEP_INDEX(HDF_PART_G7(N),TRIM(LPC%SMOKEVIEW_LABEL(NN)),BASE,HDF_PART_CRP_LIST(N),&
+                             HDF_PART_PLIST_ID(N))
    ENDDO
+
+   ! One cell per particle, so the output time's cells and connectivity start where its points do
+
+   CALL APPEND_STEP(HDF_PART_G5(N),HDF_PART_CRP_LIST(N),HDF_PART_PLIST_ID(N),HDF_PART_COUNTER(N),T,NMESHES,&
+                    PART_BASE,POINT_BASE)
 
    DEALLOCATE(VERTICES) ; DEALLOCATE(TA)
    DEALLOCATE(CONN) ; DEALLOCATE(TYPES) ; DEALLOCATE(OFFS) ; DEALLOCATE(QP)
@@ -6616,8 +3571,5 @@ END SUBROUTINE DUMP_PART_VTKHDF
 #endif
 
 
-
 END MODULE VTK_FDS_INTERFACE
-
-
 
