@@ -761,8 +761,8 @@ END SUBROUTINE CREATE_OPEN_VTKHDF_SERIES
 !> \param G6 VTKHDF/Steps/CellDataOffsets group (out)
 !> \param G7 VTKHDF/Steps/PointDataOffsets group (out)
 !>
-!> Only reached when VTK_KEEPOPEN is false, which reopens each file at every
-!> output time rather than holding it open for the run.
+!> Used when VTK_KEEPOPEN is false, which reopens each file at every output time, and by
+!> FLUSH_VTKHDF, which closes and reopens each file to write it out.
 
 SUBROUTINE OPEN_VTKHDF_SERIES(FILENAME,FILE_ID,PLIST_ID,G1,G2,G3,G4,G5,G6,G7)
    CHARACTER(*), INTENT(IN) :: FILENAME
@@ -1087,17 +1087,18 @@ HDF_SM3D_NPOINTS = COUNTS(1,:)
 
 END SUBROUTINE INITIALIZE_VTKHDF_SMOKE3D
 
-!> \brief Make the VTKHDF files written since the last flush readable on disk
+!> \brief Write out the VTKHDF files written since the last flush, so that they are readable on disk
 !>
-!> With MPI-IO, HDF5 defers the superblock, group and object-header writes, so a run that
-!> is killed without closing its files leaves them with no readable header.  Flushing pushes
-!> the metadata out so that the files on disk stay loadable while the run continues.
+!> HDF5 defers the superblock, group and object-header writes, so a run that is killed
+!> without closing its files leaves them with no readable header.  This writes out each file
+!> written since the last flush.  The files follow the DT_FLUSH clock of the other output
+!> files, and every process calls this at the same time steps, because the work is collective.
 !>
-!> Every flush ends in an MPI_File_sync, which on many file systems costs far more than the
-!> output itself, so the files follow the DT_FLUSH clock of the other output files rather
-!> than being flushed at every output time, and a file not written since its last flush is
-!> skipped.  Files that are closed after each output time are complete on disk already.
-!> Every process calls this at the same time steps, because a flush is collective.
+!> With MPI-IO, H5Fflush ends in an MPI_File_sync, an fsync on every process, which on many
+!> file systems costs far more than the output itself.  So the files are closed instead,
+!> which writes them out completely and hands the data to the operating system without
+!> forcing it to disk, and reopened.  On a single process HDF5's default driver flushes
+!> without a sync, so H5Fflush is cheaper there than reopening the files and their datasets.
 
 SUBROUTINE FLUSH_VTKHDF
 
@@ -1105,21 +1106,40 @@ USE COMP_FUNCTIONS, ONLY : CURRENT_TIME
 INTEGER :: II,N,ERROR
 REAL(EB) :: TNOW
 
-IF (.NOT.VTK_KEEPOPEN) RETURN
+IF (.NOT.VTK_KEEPOPEN) RETURN   ! The files are closed after each output time
 TNOW = CURRENT_TIME()
 
-IF (SLCF_UNFLUSHED .AND. ALLOCATED(HDF_SLCF_FILE_ID)) THEN
-   DO II=1,MESHES(1)%N_UNIQUE_SLCF
-      CALL H5FFLUSH_F(HDF_SLCF_FILE_ID(II),H5F_SCOPE_GLOBAL_F,ERROR)
-   ENDDO
-ENDIF
-IF (SM3D_UNFLUSHED .AND. N_SMOKE3D>0) CALL H5FFLUSH_F(HDF_SM3D_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
-IF (BNDF_UNFLUSHED) CALL H5FFLUSH_F(HDF_BNDF_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
-IF (PART_UNFLUSHED .AND. ALLOCATED(HDF_PART_FILE_ID)) THEN
-   DO N=1,N_LAGRANGIAN_CLASSES
-      CALL H5FFLUSH_F(HDF_PART_FILE_ID(N),H5F_SCOPE_GLOBAL_F,ERROR)
-   ENDDO
-ENDIF
+SINGLE_PROCESS_IF: IF (N_MPI_PROCESSES==1) THEN
+   IF (SLCF_UNFLUSHED .AND. ALLOCATED(HDF_SLCF_FILE_ID)) THEN
+      DO II=1,MESHES(1)%N_UNIQUE_SLCF
+         CALL H5FFLUSH_F(HDF_SLCF_FILE_ID(II),H5F_SCOPE_GLOBAL_F,ERROR)
+      ENDDO
+   ENDIF
+   IF (SM3D_UNFLUSHED .AND. N_SMOKE3D>0) CALL H5FFLUSH_F(HDF_SM3D_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
+   IF (BNDF_UNFLUSHED) CALL H5FFLUSH_F(HDF_BNDF_FILE_ID,H5F_SCOPE_GLOBAL_F,ERROR)
+   IF (PART_UNFLUSHED .AND. ALLOCATED(HDF_PART_FILE_ID)) THEN
+      DO N=1,N_LAGRANGIAN_CLASSES
+         CALL H5FFLUSH_F(HDF_PART_FILE_ID(N),H5F_SCOPE_GLOBAL_F,ERROR)
+      ENDDO
+   ENDIF
+ELSE SINGLE_PROCESS_IF
+   IF (SLCF_UNFLUSHED .AND. ALLOCATED(HDF_SLCF_FILE_ID)) THEN
+      CALL CLOSE_VTKHDF_SLICE()
+      CALL OPEN_VTKHDF_SLICE()
+   ENDIF
+   IF (SM3D_UNFLUSHED .AND. N_SMOKE3D>0) THEN
+      CALL CLOSE_VTKHDF_SMOKE3D()
+      CALL OPEN_VTKHDF_SMOKE3D()
+   ENDIF
+   IF (BNDF_UNFLUSHED) THEN
+      CALL CLOSE_VTKHDF_BNDF()
+      CALL OPEN_VTKHDF_BNDF()
+   ENDIF
+   IF (PART_UNFLUSHED .AND. ALLOCATED(HDF_PART_FILE_ID)) THEN
+      CALL CLOSE_VTKHDF_PART()
+      CALL OPEN_VTKHDF_PART()
+   ENDIF
+ENDIF SINGLE_PROCESS_IF
 
 SLCF_UNFLUSHED = .FALSE.
 SM3D_UNFLUSHED = .FALSE.
@@ -1168,7 +1188,7 @@ INTEGER :: IQ
    DEALLOCATE(HDF_SLCF_G7)
 END SUBROUTINE CLOSE_VTKHDF_SLICE
 
-!> \brief Reopen the boundary VTKHDF file, when the files are not held open
+!> \brief Reopen the boundary VTKHDF file
 
 SUBROUTINE OPEN_VTKHDF_BNDF()
    CHARACTER(FN_LENGTH) :: FILENAME
@@ -1178,7 +1198,7 @@ SUBROUTINE OPEN_VTKHDF_BNDF()
       HDF_BNDF_G1,HDF_BNDF_G2,HDF_BNDF_G3,HDF_BNDF_G4,HDF_BNDF_G5,HDF_BNDF_G6,HDF_BNDF_G7)
 END SUBROUTINE OPEN_VTKHDF_BNDF
 
-!> \brief Reopen the Smoke3D VTKHDF file, when the files are not held open
+!> \brief Reopen the Smoke3D VTKHDF file
 
 SUBROUTINE OPEN_VTKHDF_SMOKE3D()
    CHARACTER(FN_LENGTH) :: FILENAME
@@ -1187,7 +1207,7 @@ SUBROUTINE OPEN_VTKHDF_SMOKE3D()
       HDF_SM3D_G1,HDF_SM3D_G2,HDF_SM3D_G3,HDF_SM3D_G4,HDF_SM3D_G5,HDF_SM3D_G6,HDF_SM3D_G7)
 END SUBROUTINE OPEN_VTKHDF_SMOKE3D
 
-!> \brief Reopen the slice VTKHDF files, when the files are not held open
+!> \brief Reopen the slice VTKHDF files
 
 SUBROUTINE OPEN_VTKHDF_SLICE()
 CHARACTER(FN_LENGTH) :: FILENAME,SLCFNAME
@@ -2294,7 +2314,7 @@ IF (DO_PART) THEN
    IF (.NOT.VTK_KEEPOPEN) CALL CLOSE_VTKHDF_PART()
 ENDIF
 
-! Note the files written, for FLUSH_VTKHDF to make readable on disk at the next flush time
+! Note the files written, for FLUSH_VTKHDF to write out at the next flush time
 
 SLCF_UNFLUSHED = SLCF_UNFLUSHED .OR. INITIAL_DUMP .OR. DO_SL3D .OR. DO_SLCF
 SM3D_UNFLUSHED = SM3D_UNFLUSHED .OR. INITIAL_DUMP .OR. DO_SM3D
