@@ -2617,6 +2617,12 @@ SUBROUTINE INITIALIZE_VTKHDF_BNDF(FILENAME)
          ENDDO PATCH_LOOP1
       ENDIF
       
+      ! The boundary file holds only the faces that have patches, which can be fewer than the
+      ! obstruction faces counted for the geometry file, so its own counts replace those.
+      NCELLS_VTK(2*NM-1) = INT(NCELLS_ACCUM,IB32)
+      NPOINTS_VTK(2*NM-1) = INT(NPOINTS_ACCUM,IB32)
+      NCONNECTIONS_VTK(2*NM-1) = INT(NCONNECTIONS_ACCUM,IB32)
+
       ! Write number of cells data to file
       START1 = 2*(NM-1)
       EXTENT1 = 1
@@ -2665,6 +2671,9 @@ SUBROUTINE INITIALIZE_VTKHDF_BNDF(FILENAME)
             NPOINTS_ACCUM = NPOINTS_ACCUM + NPOINTS
          ENDIF
       ENDIF
+      NCELLS_VTK(2*NM) = INT(NCELLS_ACCUM,IB32)
+      NPOINTS_VTK(2*NM) = INT(NPOINTS_ACCUM,IB32)
+      NCONNECTIONS_VTK(2*NM) = INT(NCONNECTIONS_ACCUM,IB32)
       
       ! Write number of cells data to file
       START1 = 2*(NM-1)+1
