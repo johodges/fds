@@ -197,6 +197,7 @@ $QFDS -d Complex_Geometry geom_bar_blowing_suction_30deg_N20.fds
 $QFDS -d Complex_Geometry geom_bar_blowing_suction_tilted_N20.fds
 $QFDS -d Complex_Geometry gable_building_wind_45deg_N32_1mesh.fds
 $QFDS -p 8 -d Complex_Geometry gable_building_wind_45deg_N32_8mesh.fds
+$QFDS -d Complex_Geometry geom_tmp_gas_front.fds
 
 $QFDS -d Controls activate_vents.fds
 $QFDS -d Controls bi_dir.fds
@@ -595,6 +596,8 @@ $QFDS -d Radiation droplet_absorption_cyl.fds
 $QFDS -d Radiation emissivity.fds
 $QFDS -p 2 -d Radiation geom_rad.fds
 $QFDS -p 8 -d Radiation geom_rad_2.fds
+$QFDS -d Radiation geom_isothermal_enclosure.fds
+$QFDS -d Radiation geom_isothermal_enclosure_wsgg.fds
 $QFDS -d Radiation hot_spheres.fds
 $QFDS -d Radiation part_attenuation.fds
 $QFDS -d Radiation plate_view_factor_2D_30.fds
@@ -893,6 +896,9 @@ $QFDS -d Turbulence dsmag_64.fds
 $QFDS -d Turbulence mu0_32.fds
 $QFDS -d Turbulence deardorff_32.fds
 $QFDS -d Turbulence deardorff_64.fds
+$QFDS -d Turbulence tensor_diffusivity.fds
+$QFDS -d Turbulence wall_model_rough.fds
+$QFDS -d Turbulence geom_wall_model_rough.fds
 $QFDS -d Turbulence vreman_32.fds
 $QFDS -d Turbulence vreman_64.fds
 $QFDS -d Turbulence wale_32.fds
@@ -906,7 +912,15 @@ $QFDS -d Turbulence sem_par_leddy_p2.fds
 $QFDS -d Turbulence sem_atm_leddy_p2.fds
 $QFDS -d Turbulence sem_ramp_leddy_p2.fds
 $QFDS -d Turbulence sem_open_wind.fds
+$QFDS -d Turbulence sem_mesh_x.fds
+$QFDS -p 2 -d Turbulence sem_mesh_x_split.fds
+$QFDS -d Turbulence sem_mesh_y.fds
+$QFDS -p 2 -d Turbulence sem_mesh_y_split.fds
+$QFDS -d Turbulence sem_mesh_z.fds
+$QFDS -p 2 -d Turbulence sem_mesh_z_split.fds
 $QFDS -d Turbulence sem_reynolds_stress.fds
+$QFDS -d Turbulence sem_eddy_shape.fds
+$QFDS -d Turbulence sem_eddy_motion.fds
 $QFDS -d Turbulence ramp_prof_u_z.fds
 
 $QFDS -d WUI Bova_1a.fds

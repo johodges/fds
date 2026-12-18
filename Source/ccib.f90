@@ -2070,7 +2070,7 @@ ELSE DO_SEPARABLE_IF
       ENDIF
       RHOF = CCM1*RHO1 + CCP1*RHO2
 
-      IF ( (K+ILH>1 .AND. K+ILH<KBAR) .AND.  &
+      IF ( (K+ILH>0 .AND. K+ILH<KBAR) .AND.  &
             WALL(CELL(CELL_INDEX(I,J,K))%WALL_INDEX(FCT*X1AXIS))%BOUNDARY_TYPE==SOLID_BOUNDARY) FBC = 0._EB
       DIV_FN_VOL = DIV_FN_VOL + REAL(FCT,EB)* ( FVZ(I,J,K+ILH) - FBC*FVZ_B(I,J,K+ILH) ) * AF
       !LHSS       = LHSS       + REAL(FCT,EB)* FBC*( 1._EB/RHOF * (P2-P1) + (KR2-KR1) )*RDN * AF
@@ -7620,6 +7620,7 @@ CASE(CC_FTYPE_CFGAS) ! Cut-cell -> use value from CUT_CELL data struct:
 
    IF (SF%TMP_GAS_FRONT > 0._EB) THEN
       B1%TMP_G = TMPA + EVALUATE_RAMP(T-T_BEGIN,SF%RAMP(TIME_TGF)%INDEX)*(SF%TMP_GAS_FRONT-TMPA)
+      IF (SF%EXTERNAL_FLUX<=TWENTY_EPSILON_EB) B1%Q_RAD_IN = B1%EMISSIVITY*SIGMA*B1%TMP_G**4
    ELSE
       B1%TMP_G = GET_CUTCELL_TMP(NM,ICC,JCC)
    ENDIF
@@ -13221,7 +13222,7 @@ SUBROUTINE CC_EDGE_TAU_OMG
 
 REAL(EB) :: VEL_T,VEL_GHOST,MUA,UUP(2),UUM(2),DRAG_FACTOR,HT_SCALE_FACTOR,VEG_HT
 INTEGER  :: IEP,JEP,KEP,SURF_INDEX,ITMP,SKIP_FCT,NPE_LIST_START,NPE_LIST_COUNT,IRCEDG,IRC,JRC,KRC,&
-            N_SOLID_CELLS_ON_EDGE,IOR,IVL,IIGM,IIGP,JJGM,JJGP,KKGM,KKGP,ICMM,ICMP,ICPM,ICPP
+            N_SOLID_CELLS_ON_EDGE,IOR,IVL,IIGM,IIGP,JJGM,JJGP,KKGM,KKGP,ICMM,ICMP,ICPM,ICPP,VELOCITY_BC_INDEX
 LOGICAL :: ALTERED_GRADIENT(-2:2),CORNER_EDGE
 REAL(EB):: XB_IB,OMEV_EP(-2:2),TAUV_EP(-2:2),DWDY,DVDZ,DUDZ,DWDX,DUDY,DVDX, &
            DUIDXJ_EP(-2:2),MU_DUIDXJ_EP(-2:2),EC_B(-2:2),EC_EP(-2:2),DEL_EP,VEL_GAS,CEP,CB,U1_T,U2_T
@@ -13715,7 +13716,10 @@ ORIENTATION_LOOP: DO IS=1,3
       ! Now get value at the boundary using wall model:
       VEL_GHOST = 0._EB
       SF=>SURFACE(SURF_INDEX)
-      SELECT CASE(SF%VELOCITY_BC_INDEX)
+      VELOCITY_BC_INDEX = SF%VELOCITY_BC_INDEX
+      ! Use no slip when roughness exceeds the distance to the velocity sample.
+      IF (SF%ROUGHNESS>DXN_STRM_UB) VELOCITY_BC_INDEX=NO_SLIP_BC
+      SELECT CASE(VELOCITY_BC_INDEX)
          CASE (FREE_SLIP_BC)
             VEL_GHOST = VEL_GAS
             DUIDXJ(ICD_SGN) = I_SGN*(VEL_GAS-VEL_GHOST)/(2._EB*DXN_STRM_UB)
@@ -14036,7 +14040,7 @@ REAL(EB), INTENT(IN), POINTER, DIMENSION(:,:,:) :: RHOP
 
 ! Local Variables:
 INTEGER  :: ICF,LCF,IRC,I,J,K,X1AXIS,JCF,ICC,JCC,ISIDE,IF_,IFACE
-REAL(EB) :: TNOW, TNOW2, RRHO, X1F, IDX, CCM1, CCP1, RHOV(-1:0), RHO0V(-1:0), FVCC, PRFCT
+REAL(EB) :: TNOW, RRHO, X1F, IDX, CCM1, CCP1, RHOV(-1:0), RHO0V(-1:0), FVCC, PRFCT
 TYPE(CC_FV_TYPE), POINTER :: FV
 
 IF ( FREEZE_VELOCITY .OR. SOLID_PHASE_ONLY ) RETURN
@@ -14229,7 +14233,7 @@ ENDDO CUTFACE_LOOP
 ENDIF CORRECT_GRAV_IF
 
 T_USED(14) = T_USED(14) + CURRENT_TIME() - TNOW
-IF (TIME_CC_IBM) T_CC_USED(CC_VELOCITY_FLUX_TIME_INDEX) = T_CC_USED(CC_VELOCITY_FLUX_TIME_INDEX) + CURRENT_TIME() - TNOW2
+IF (TIME_CC_IBM) T_CC_USED(CC_VELOCITY_FLUX_TIME_INDEX) = T_CC_USED(CC_VELOCITY_FLUX_TIME_INDEX) + CURRENT_TIME() - TNOW
 RETURN
 END SUBROUTINE CC_VELOCITY_FLUX
 
@@ -14555,7 +14559,7 @@ REAL(EB), INTENT(IN) :: DT
 ! Local Variables:
 INTEGER :: I,J,K,IW,II,JJ,KK,IIG,JJG,KKG,IOR,X1AXIS,ICF,JCF,IIO,JJO,KKO,IIO1,IIO2,JJO1,JJO2,KKO1,KKO2,ICC_LO,ICC_HI,IF_,IRC
 INTEGER :: IROW
-REAL(EB):: ITERATIVE_FACTOR, UN_NEW, UN_NEW_OTHER, VELOCITY_ERROR, IDX, DUDT, DVDT, DWDT, DA_OTHER, AREA_FC, TNOW
+REAL(EB):: ITERATIVE_FACTOR, UN_NEW, UN_NEW_OTHER, VELOCITY_ERROR, IDX, IDX_OTHER, DUDT, DVDT, DWDT, DA_OTHER, AREA_FC, TNOW
 REAL(EB):: X_LO, X_HI  ! Centroid coordinates for proper IDX calculation in RC faces
 TYPE(OMESH_TYPE), POINTER :: OM
 TYPE(MESH_TYPE), POINTER :: M2
@@ -14727,13 +14731,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDXN(IIO)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDXN(IIO)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DUDT = -OM%CFHALO_FN(IROW) - IDX*(OM%H(IIO+1,JJO,KKO)-OM%H(IIO,JJO,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DUDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%H(IIO+1,JJO,KKO)-OM%H(IIO,JJO,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + (OM%CFHALO_VEL(IROW) + DT*DUDT)*CF2%AREA(JCF)
                         ENDDO
                      ELSE
@@ -14743,8 +14747,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(IAXIS,1); ELSE; X_LO=M2%XC(IIO); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(IAXIS,1); ELSE; X_HI=M2%XC(IIO+1); ENDIF
                         IRC = M2%FCVAR(IIO,JJO,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DUDT = -OM%FVX(IIO,JJO,KKO) - IDX*(OM%H(IIO+1,JJO,KKO)-OM%H(IIO,JJO,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DUDT = -OM%FVX(IIO,JJO,KKO) - IDX_OTHER*(OM%H(IIO+1,JJO,KKO)-OM%H(IIO,JJO,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + (OM%U(IIO,JJO,KKO) + DT*DUDT)*AREA_FC
                      ENDIF
                   ENDDO
@@ -14759,13 +14763,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO-1,JJO,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDXN(IIO-1)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDXN(IIO-1)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DUDT = -OM%CFHALO_FN(IROW) - IDX*(OM%H(IIO,JJO,KKO)-OM%H(IIO-1,JJO,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DUDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%H(IIO,JJO,KKO)-OM%H(IIO-1,JJO,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + (OM%CFHALO_VEL(IROW) + DT*DUDT)*CF2%AREA(JCF)
                         ENDDO
                      ELSE
@@ -14775,8 +14779,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(IAXIS,1); ELSE; X_LO=M2%XC(IIO-1); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(IAXIS,1); ELSE; X_HI=M2%XC(IIO); ENDIF
                         IRC = M2%FCVAR(IIO-1,JJO,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DUDT = -OM%FVX(IIO-1,JJO,KKO) - IDX*(OM%H(IIO,JJO,KKO)-OM%H(IIO-1,JJO,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DUDT = -OM%FVX(IIO-1,JJO,KKO) - IDX_OTHER*(OM%H(IIO,JJO,KKO)-OM%H(IIO-1,JJO,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + (OM%U(IIO-1,JJO,KKO) + DT*DUDT)*AREA_FC
                      ENDIF
                   ENDDO
@@ -14791,13 +14795,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDYN(JJO)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDYN(JJO)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DVDT = -OM%CFHALO_FN(IROW) - IDX*(OM%H(IIO,JJO+1,KKO)-OM%H(IIO,JJO,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DVDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%H(IIO,JJO+1,KKO)-OM%H(IIO,JJO,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + (OM%CFHALO_VEL(IROW) + DT*DVDT)*CF2%AREA(JCF)
                         ENDDO
                      ELSE
@@ -14807,8 +14811,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(JAXIS,1); ELSE; X_LO=M2%YC(JJO); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(JAXIS,1); ELSE; X_HI=M2%YC(JJO+1); ENDIF
                         IRC = M2%FCVAR(IIO,JJO,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DVDT = -OM%FVY(IIO,JJO,KKO) - IDX*(OM%H(IIO,JJO+1,KKO)-OM%H(IIO,JJO,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DVDT = -OM%FVY(IIO,JJO,KKO) - IDX_OTHER*(OM%H(IIO,JJO+1,KKO)-OM%H(IIO,JJO,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + (OM%V(IIO,JJO,KKO) + DT*DVDT)*AREA_FC
                      ENDIF
                   ENDDO
@@ -14823,13 +14827,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO-1,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDYN(JJO-1)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDYN(JJO-1)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DVDT = -OM%CFHALO_FN(IROW) - IDX*(OM%H(IIO,JJO,KKO)-OM%H(IIO,JJO-1,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DVDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%H(IIO,JJO,KKO)-OM%H(IIO,JJO-1,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + (OM%CFHALO_VEL(IROW) + DT*DVDT)*CF2%AREA(JCF)
                         ENDDO
                      ELSE
@@ -14839,8 +14843,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(JAXIS,1); ELSE; X_LO=M2%YC(JJO-1); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(JAXIS,1); ELSE; X_HI=M2%YC(JJO); ENDIF
                         IRC = M2%FCVAR(IIO,JJO-1,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DVDT = -OM%FVY(IIO,JJO-1,KKO) - IDX*(OM%H(IIO,JJO,KKO)-OM%H(IIO,JJO-1,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DVDT = -OM%FVY(IIO,JJO-1,KKO) - IDX_OTHER*(OM%H(IIO,JJO,KKO)-OM%H(IIO,JJO-1,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + (OM%V(IIO,JJO-1,KKO) + DT*DVDT)*AREA_FC
                      ENDIF
                   ENDDO
@@ -14855,13 +14859,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDZN(KKO)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDZN(KKO)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DWDT = -OM%CFHALO_FN(IROW) - IDX*(OM%H(IIO,JJO,KKO+1)-OM%H(IIO,JJO,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DWDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%H(IIO,JJO,KKO+1)-OM%H(IIO,JJO,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + (OM%CFHALO_VEL(IROW) + DT*DWDT)*CF2%AREA(JCF)
                         ENDDO
                      ELSE
@@ -14871,8 +14875,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(KAXIS,1); ELSE; X_LO=M2%ZC(KKO); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(KAXIS,1); ELSE; X_HI=M2%ZC(KKO+1); ENDIF
                         IRC = M2%FCVAR(IIO,JJO,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DWDT = -OM%FVZ(IIO,JJO,KKO) - IDX*(OM%H(IIO,JJO,KKO+1)-OM%H(IIO,JJO,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DWDT = -OM%FVZ(IIO,JJO,KKO) - IDX_OTHER*(OM%H(IIO,JJO,KKO+1)-OM%H(IIO,JJO,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + (OM%W(IIO,JJO,KKO) + DT*DWDT)*AREA_FC
                      ENDIF
                   ENDDO
@@ -14887,13 +14891,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO,KKO-1,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDZN(KKO-1)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDZN(KKO-1)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DWDT = -OM%CFHALO_FN(IROW) - IDX*(OM%H(IIO,JJO,KKO)-OM%H(IIO,JJO,KKO-1))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DWDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%H(IIO,JJO,KKO)-OM%H(IIO,JJO,KKO-1))
                               UN_NEW_OTHER = UN_NEW_OTHER + (OM%CFHALO_VEL(IROW) + DT*DWDT)*CF2%AREA(JCF)
                         ENDDO
                      ELSE
@@ -14903,8 +14907,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(KAXIS,1); ELSE; X_LO=M2%ZC(KKO-1); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(KAXIS,1); ELSE; X_HI=M2%ZC(KKO); ENDIF
                         IRC = M2%FCVAR(IIO,JJO,KKO-1,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DWDT = -OM%FVZ(IIO,JJO,KKO-1) - IDX*(OM%H(IIO,JJO,KKO)-OM%H(IIO,JJO,KKO-1))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DWDT = -OM%FVZ(IIO,JJO,KKO-1) - IDX_OTHER*(OM%H(IIO,JJO,KKO)-OM%H(IIO,JJO,KKO-1))
                         UN_NEW_OTHER = UN_NEW_OTHER + (OM%W(IIO,JJO,KKO-1) + DT*DWDT)*AREA_FC
                      ENDIF
                   ENDDO
@@ -14922,13 +14926,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDXN(IIO)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDXN(IIO)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DUDT = -OM%CFHALO_FN(IROW) - IDX*(OM%HS(IIO+1,JJO,KKO)-OM%HS(IIO,JJO,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DUDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%HS(IIO+1,JJO,KKO)-OM%HS(IIO,JJO,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + &
                               0.5_EB*( OM%CFHALO_VEL(IROW)+OM%CFHALO_VELS(IROW) + DT*DUDT )*CF2%AREA(JCF)
                         ENDDO
@@ -14939,8 +14943,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(IAXIS,1); ELSE; X_LO=M2%XC(IIO); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(IAXIS,1); ELSE; X_HI=M2%XC(IIO+1); ENDIF
                         IRC = M2%FCVAR(IIO,JJO,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DUDT = -OM%FVX(IIO,JJO,KKO) - IDX*(OM%HS(IIO+1,JJO,KKO)-OM%HS(IIO,JJO,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DUDT = -OM%FVX(IIO,JJO,KKO) - IDX_OTHER*(OM%HS(IIO+1,JJO,KKO)-OM%HS(IIO,JJO,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + &
                         0.5_EB*(OM%U(IIO,JJO,KKO)+OM%US(IIO,JJO,KKO) + DT*DUDT)*AREA_FC
                      ENDIF
@@ -14956,13 +14960,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO-1,JJO,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDXN(IIO-1)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDXN(IIO-1)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DUDT = -OM%CFHALO_FN(IROW) - IDX*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO-1,JJO,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DUDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO-1,JJO,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + &
                               0.5_EB*( OM%CFHALO_VEL(IROW)+OM%CFHALO_VELS(IROW) + DT*DUDT )*CF2%AREA(JCF)
                         ENDDO
@@ -14973,8 +14977,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(IAXIS,1); ELSE; X_LO=M2%XC(IIO-1); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(IAXIS,1); ELSE; X_HI=M2%XC(IIO); ENDIF
                         IRC = M2%FCVAR(IIO-1,JJO,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DUDT = -OM%FVX(IIO-1,JJO,KKO) - IDX*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO-1,JJO,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DUDT = -OM%FVX(IIO-1,JJO,KKO) - IDX_OTHER*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO-1,JJO,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + &
                         0.5_EB*(OM%U(IIO-1,JJO,KKO)+OM%US(IIO-1,JJO,KKO) + DT*DUDT)*AREA_FC
                      ENDIF
@@ -14990,13 +14994,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDYN(JJO)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDYN(JJO)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DVDT = -OM%CFHALO_FN(IROW) - IDX*(OM%HS(IIO,JJO+1,KKO)-OM%HS(IIO,JJO,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DVDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%HS(IIO,JJO+1,KKO)-OM%HS(IIO,JJO,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + &
                               0.5_EB*( OM%CFHALO_VEL(IROW)+OM%CFHALO_VELS(IROW) + DT*DVDT )*CF2%AREA(JCF)
                         ENDDO
@@ -15007,8 +15011,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(JAXIS,1); ELSE; X_LO=M2%YC(JJO); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(JAXIS,1); ELSE; X_HI=M2%YC(JJO+1); ENDIF
                         IRC = M2%FCVAR(IIO,JJO,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DVDT = -OM%FVY(IIO,JJO,KKO) - IDX*(OM%HS(IIO,JJO+1,KKO)-OM%HS(IIO,JJO,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DVDT = -OM%FVY(IIO,JJO,KKO) - IDX_OTHER*(OM%HS(IIO,JJO+1,KKO)-OM%HS(IIO,JJO,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + &
                         0.5_EB*(OM%V(IIO,JJO,KKO)+OM%VS(IIO,JJO,KKO) + DT*DVDT)*AREA_FC
                      ENDIF
@@ -15024,13 +15028,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO-1,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDYN(JJO-1)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDYN(JJO-1)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DVDT = -OM%CFHALO_FN(IROW) - IDX*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO,JJO-1,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DVDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO,JJO-1,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + &
                               0.5_EB*( OM%CFHALO_VEL(IROW)+OM%CFHALO_VELS(IROW) + DT*DVDT )*CF2%AREA(JCF)
                         ENDDO
@@ -15041,8 +15045,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(JAXIS,1); ELSE; X_LO=M2%YC(JJO-1); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(JAXIS,1); ELSE; X_HI=M2%YC(JJO); ENDIF
                         IRC = M2%FCVAR(IIO,JJO-1,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DVDT = -OM%FVY(IIO,JJO-1,KKO) - IDX*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO,JJO-1,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DVDT = -OM%FVY(IIO,JJO-1,KKO) - IDX_OTHER*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO,JJO-1,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + &
                         0.5_EB*(OM%V(IIO,JJO-1,KKO)+OM%VS(IIO,JJO-1,KKO) + DT*DVDT)*AREA_FC
                      ENDIF
@@ -15058,13 +15062,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO,KKO,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDZN(KKO)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDZN(KKO)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DWDT = -OM%CFHALO_FN(IROW) - IDX*(OM%HS(IIO,JJO,KKO+1)-OM%HS(IIO,JJO,KKO))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DWDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%HS(IIO,JJO,KKO+1)-OM%HS(IIO,JJO,KKO))
                               UN_NEW_OTHER = UN_NEW_OTHER + &
                               0.5_EB*( OM%CFHALO_VEL(IROW)+OM%CFHALO_VELS(IROW) + DT*DWDT )*CF2%AREA(JCF)
                         ENDDO
@@ -15075,8 +15079,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(KAXIS,1); ELSE; X_LO=M2%ZC(KKO); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(KAXIS,1); ELSE; X_HI=M2%ZC(KKO+1); ENDIF
                         IRC = M2%FCVAR(IIO,JJO,KKO,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DWDT = -OM%FVZ(IIO,JJO,KKO) - IDX*(OM%HS(IIO,JJO,KKO+1)-OM%HS(IIO,JJO,KKO))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DWDT = -OM%FVZ(IIO,JJO,KKO) - IDX_OTHER*(OM%HS(IIO,JJO,KKO+1)-OM%HS(IIO,JJO,KKO))
                         UN_NEW_OTHER = UN_NEW_OTHER + &
                         0.5_EB*(OM%W(IIO,JJO,KKO)+OM%WS(IIO,JJO,KKO) + DT*DWDT)*AREA_FC
                      ENDIF
@@ -15092,13 +15096,13 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
 
                      ICF = M2%FCVAR(IIO,JJO,KKO-1,CC_IDCF,X1AXIS)
                      IF (ICF>0) THEN
-                        CF2 =>M2%CUT_FACE(ICF); IDX = M2%RDZN(KKO-1)
+                        CF2 =>M2%CUT_FACE(ICF); IDX_OTHER = M2%RDZN(KKO-1)
                         DO JCF=1,CF2%NFACE
                               DA_OTHER = DA_OTHER  + CF2%AREA(JCF)
                               IF_=CF2%FC(JCF)
                               IROW = OM%CFHALO_ROW0(ICF)+JCF-1
-                              IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
-                              DWDT = -OM%CFHALO_FN(IROW) - IDX*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO,JJO,KKO-1))
+                              IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(CF2%XCENHIGH(X1AXIS,JCF)-CF2%XCENLOW(X1AXIS,JCF)))
+                              DWDT = -OM%CFHALO_FN(IROW) - IDX_OTHER*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO,JJO,KKO-1))
                               UN_NEW_OTHER = UN_NEW_OTHER + &
                               0.5_EB*( OM%CFHALO_VEL(IROW)+OM%CFHALO_VELS(IROW) + DT*DWDT )*CF2%AREA(JCF)
                         ENDDO
@@ -15109,8 +15113,8 @@ CHECK_WALL_LOOP: DO IW=1,N_EXTERNAL_WALL_CELLS
                         IF (ICC_LO>0) THEN; X_LO=M2%CUT_CELL(ICC_LO)%XYZCEN(KAXIS,1); ELSE; X_LO=M2%ZC(KKO-1); ENDIF
                         IF (ICC_HI>0) THEN; X_HI=M2%CUT_CELL(ICC_HI)%XYZCEN(KAXIS,1); ELSE; X_HI=M2%ZC(KKO); ENDIF
                         IRC = M2%FCVAR(IIO,JJO,KKO-1,CC_IDRC,X1AXIS); IF_=0; IF (IRC>0) IF_=M2%RC_FACE(IRC)%FC
-                        IDX = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
-                        DWDT = -OM%FVZ(IIO,JJO,KKO-1) - IDX*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO,JJO,KKO-1))
+                        IDX_OTHER = GET_FV_FACE_RDN(EWC%NOM,IF_,1._EB/(X_HI - X_LO))
+                        DWDT = -OM%FVZ(IIO,JJO,KKO-1) - IDX_OTHER*(OM%HS(IIO,JJO,KKO)-OM%HS(IIO,JJO,KKO-1))
                         UN_NEW_OTHER = UN_NEW_OTHER + &
                         0.5_EB*(OM%W(IIO,JJO,KKO-1)+OM%WS(IIO,JJO,KKO-1) + DT*DWDT)*AREA_FC
                      ENDIF
@@ -21589,7 +21593,7 @@ DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
       ! The zone sum in DIVERGENCE_PART_1 ran before this face integral was written.
       IF (N_ZONE>0) THEN
          IPZ=MFV%PRESSURE_ZONE(I,J,K)
-         IF (IPZ>=1 .AND. IPZ<=N_ZONE) THEN
+         IF (IPZ>=1 .AND. IPZ<=N_ZONE .AND. MFV%INTERPOLATED_MESH(I,J,K)==0) THEN
             IF (.NOT.MFV%CELL(MFV%CELL_INDEX(I,J,K))%SOLID) &
                DSUM(IPZ)=DSUM(IPZ)+MFV%DX(I)*MFV%DY(J)*MFV%DZ(K)*(TH_DIV(IS)-DPOLD)
          ENDIF
@@ -21630,7 +21634,8 @@ DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
       ! Same zone-sum correction for a cut-cell host the regular row skipped.
       IF (N_ZONE>0) THEN
          IPZ=MFV%PRESSURE_ZONE(I,J,K)
-         IF (IPZ>=1 .AND. IPZ<=N_ZONE) DSUM(IPZ)=DSUM(IPZ)+VOL*(DIVVOL/VOL-DPOLD)
+         IF (IPZ>=1 .AND. IPZ<=N_ZONE .AND. MFV%INTERPOLATED_MESH(I,J,K)==0) &
+            DSUM(IPZ)=DSUM(IPZ)+VOL*(DIVVOL/VOL-DPOLD)
       ENDIF
       MFV%WORK1(I,J,K)=RTRMVOL/VOL
    ENDDO
